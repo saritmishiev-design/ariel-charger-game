@@ -5,7 +5,7 @@ import { Vehicle } from './vehicle.js';
 import { TCS_LEVELS } from './drivetrain.js';
 import { CarModel, PAINTS } from './carModel.js';
 import { Track, TERRAIN_GROUP, DRAG_LENGTH } from './track.js';
-import { Controls } from './controls.js';
+import { Controls, holdTracker } from './controls.js';
 import { AudioEngine } from './audio.js';
 import { HUD, fmtTime } from './hud.js';
 import { TyreSmoke, SkidMarks } from './effects.js';
@@ -104,7 +104,9 @@ const materials = {
   wall: new CANNON.Material('wall'),
 };
 world.addContactMaterial(new CANNON.ContactMaterial(materials.chassis, materials.wall, WALL_CONTACT));
-world.addContactMaterial(new CANNON.ContactMaterial(materials.chassis, materials.ground, { friction: 0.45, restitution: 0.02 }));
+// Body vs ground (only after a crash or a huge bump): low friction and no bounce, so a scraping
+// nose or sill slides instead of digging in and tripping the car over
+world.addContactMaterial(new CANNON.ContactMaterial(materials.chassis, materials.ground, { friction: 0.22, restitution: 0 }));
 
 const SMOKE_RATE = HIGH ? 85 : 55;   // puffs per second per driven tyre at full wheelspin
 const smokeAcc = [0, 0, 0, 0];
@@ -158,12 +160,16 @@ const state = {
   lap: 0, lapStart: null, lastLap: null, sector: 0, trackIndex: -1,
   upsideTimer: 0, offroad: false, time: 0, simTime: 0, speedFx: 0,
 };
-const CAM_MODES = ['chase', 'cockpit', 'hood'];
-const CAM_LABELS = { chase: 'CHASE', cockpit: 'COCKPIT', hood: 'HOOD' };
-const CAM_NAMES = { chase: 'Chase cam', cockpit: 'Cockpit view', hood: 'Hood / bumper cam' };
+const CAM_MODES = ['chase', 'near', 'cockpit', 'hood', 'bumper'];
+const CAM_LABELS = { chase: 'CHASE', near: 'NEAR', cockpit: 'COCKPIT', hood: 'HOOD', bumper: 'BUMPER' };
+const CAM_NAMES = { chase: 'Chase cam (far)', near: 'Chase cam (near)', cockpit: 'Cockpit view', hood: 'Hood cam', bumper: 'Bumper cam' };
+// Saved camera index from before BUILD 17 (chase, cockpit, hood)
+if (settings.camV !== 2) { settings.cam = [0, 2, 3][settings.cam | 0] ?? 0; settings.camV = 2; state.camMode = settings.cam; }
+const BUMPER_EYE = new THREE.Vector3();
 // Eye points (COCKPIT_EYE, HOOD_EYE) are in the car body's frame (origin = centre of mass,
 // forward = -Z), set per car in buildWorld()
 const COCKPIT_TILT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -0.06);
+const HOOD_TILT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -0.035);
 function setCam(i, announce = true) {
   state.camMode = ((i % CAM_MODES.length) + CAM_MODES.length) % CAM_MODES.length;
   camInit = false;
@@ -200,9 +206,19 @@ function updateNos(dt, input) {
   if (d.limiterCut && Math.random() < 0.25) nos.spit = 0.55 + Math.random() * 0.3;
   // Nitromethane: the headers spit flame under load, and on every lift
   if (SPEC.fuel === 'nitro' && d.running && Math.random() < (d.load > 0.6 ? 0.35 : d.load < 0.05 && d.rpm > 2500 ? 0.2 : 0)) nos.spit = 0.6 + Math.random() * 0.5;
+  // Backfire: a big engine snapping shut from full throttle at high revs (or a power shift) dumps
+  // unburnt fuel into hot headers — a bang and a lick of flame
+  const hpK = clamp((ENGINE.peakHp - 380) / 900, 0, 1);
+  const lift = nos.prevThr > 0.6 && input.throttle < 0.12;
+  if (hpK > 0 && d.running && d.rpm > SPEC.redlineRpm * 0.5 && lift && Math.random() < 0.55 + 0.4 * hpK) backfire(hpK);
+  nos.prevThr = input.throttle;
   nos.spit *= Math.max(0, 1 - dt * 14);
   car.flame = Math.max(nos.fx, nos.spit);
   if (nos.spraying && Math.random() < dt * 8) haptic(8);
+}
+function backfire(k) {
+  nos.spit = Math.max(nos.spit, 0.55 + 0.5 * k + Math.random() * 0.3);
+  audio.backfire(0.5 + 0.5 * k);
 }
 let nosUi = '';
 function syncNosUi() {
@@ -340,7 +356,7 @@ function updateCamera(dt) {
   const mode = CAM_MODES[state.camMode];
   const speed = Math.abs(vehicle.speed);
   audio.setInterior(mode === 'cockpit');
-  car.interior.visible = mode !== 'hood';   // seats, dash and wheel show in chase and cockpit views
+  car.interior.visible = mode !== 'hood' && mode !== 'bumper';   // seats, dash and wheel show in chase and cockpit views
   const nosFov = nos.fx * 12;                // NOS: the world rushes at you
   // Sense of speed above 120 km/h: wider FOV, edge blur (in frame()) and a gentle road buzz
   const kmh = speed * 3.6;
@@ -351,21 +367,26 @@ function updateCamera(dt) {
   const buzzX = (Math.sin(tt * 53) * 0.6 + Math.sin(tt * 31.7) * 0.4) * sfx;
   const buzzY = (Math.sin(tt * 47.3) * 0.6 + Math.sin(tt * 23.1) * 0.4) * sfx;
 
-  if (mode !== 'chase') {
+  if (mode !== 'chase' && mode !== 'near') {
     const q = car.body.getWorldQuaternion(new THREE.Quaternion());
-    const eye = (mode === 'cockpit' ? COCKPIT_EYE : HOOD_EYE).clone().applyQuaternion(q).add(p);
+    const eye = (mode === 'cockpit' ? COCKPIT_EYE : mode === 'hood' ? HOOD_EYE : BUMPER_EYE).clone().applyQuaternion(q).add(p);
     camera.position.copy(eye);
     if (mode === 'cockpit') q.multiply(COCKPIT_TILT);
+    else if (mode === 'hood') q.multiply(HOOD_TILT);
     camera.quaternion.slerp(q, camInit ? 1 - Math.exp(-dt * 18) : 1);
-    const shake = nos.fx * 0.006;
-    camera.position.x += (Math.random() - 0.5) * shake + buzzX * 0.006;
-    camera.position.y += (Math.random() - 0.5) * shake + buzzY * 0.008;
-    camera.fov = (mode === 'cockpit' ? 66 : 70) + speed * 0.08 + nosFov + sfx * 9;
+    // engine shake reaches the hood (and the blower sitting on it)
+    const eng = mode === 'hood' ? Math.pow(clamp(vehicle.rpm / SPEC.limiterRpm, 0, 1), 3) * 0.006 * (vehicle.drivetrain.load + 0.3) : 0;
+    const shake = nos.fx * 0.006 + eng;
+    const low = mode === 'bumper' ? 1.6 : 1;
+    camera.position.x += (Math.random() - 0.5) * shake + buzzX * 0.006 * low;
+    camera.position.y += (Math.random() - 0.5) * shake + buzzY * 0.008 * low;
+    camera.fov = (mode === 'cockpit' ? 66 : mode === 'hood' ? 68 : 72) + speed * 0.08 + nosFov + sfx * 9;
     camInit = true;
   } else {
-    const dist = 6.6, height = 2.0;
+    const near = mode === 'near';
+    const dist = near ? 4.7 : 7.2, height = near ? 1.55 : 2.2;
     const desired = new THREE.Vector3().copy(p).addScaledVector(fwd, -dist).add(new THREE.Vector3(0, height, 0));
-    const look = new THREE.Vector3().copy(p).addScaledVector(fwd, 4).add(new THREE.Vector3(0, 0.7, 0));
+    const look = new THREE.Vector3().copy(p).addScaledVector(fwd, near ? 3.2 : 4).add(new THREE.Vector3(0, near ? 0.6 : 0.7, 0));
     if (!camInit) { camPos.copy(desired); camLook.copy(look); camInit = true; }
     camPos.lerp(desired, 1 - Math.exp(-dt * 7));
     camLook.lerp(look, 1 - Math.exp(-dt * 12));
@@ -377,7 +398,7 @@ function updateCamera(dt) {
     camera.position.x += (Math.random() - 0.5) * shake + buzzX * 0.035;
     camera.position.y += (Math.random() - 0.5) * shake + buzzY * 0.03;
     camera.lookAt(camLook);
-    camera.fov = 60 + Math.min(18, speed * 0.2) + nosFov + sfx * 12;
+    camera.fov = (near ? 64 : 58) + Math.min(18, speed * 0.2) + nosFov + sfx * 12;
   }
   camera.updateProjectionMatrix();
 
@@ -574,7 +595,7 @@ function processEvents() {
       case 'ignition': audio.ignition(); haptic(40); break;
       case 'stall': audio.stall(); haptic([60, 40, 60]); hud.toast(evMsgs.stall, 2.5); break;
       case 'starterFail': hud.toast(evMsgs.starterFail, 2); break;
-      case 'shiftUp': audio.shift(true); break;
+      case 'shiftUp': audio.shift(true); if (ENGINE.peakHp > 450 && vehicle.drivetrain.throttleInput > 0.6 && Math.random() < 0.6) backfire(clamp((ENGINE.peakHp - 380) / 900, 0, 1)); break;
       case 'shiftDown': audio.shift(false); break;
       case 'grind': audio.grind(); if (!settings.auto) hud.toast('GRIND! Use the clutch', 1.4); break;
       case 'limiter': haptic(12); break;
@@ -622,12 +643,12 @@ function tick(dt, input) {
   // Surface under the car
   const b = vehicle.body;
   const q = track.query(b.position.x, b.position.z, state.trackIndex);
-  const edge = track.half + 1.3;
+  const edge = track.half + track.curbW;
   if (track.isFree) {
     const on = track.onPad(b.position.x, b.position.z);
     vehicle.surfaceMu = on ? 1 : 0.62; vehicle.surfaceDrag = on ? 1 : 7; state.offroad = !on;
   } else if (q.dist < edge) { vehicle.surfaceMu = 1; vehicle.surfaceDrag = 1; state.offroad = false; }
-  else if (q.dist < edge + 2.2) { vehicle.surfaceMu = 0.85; vehicle.surfaceDrag = 2.5; state.offroad = true; }
+  else if (q.dist < edge + track.vergeW) { vehicle.surfaceMu = 0.85; vehicle.surfaceDrag = 2.5; state.offroad = true; }
   else { vehicle.surfaceMu = 0.62; vehicle.surfaceDrag = 7; state.offroad = true; }
   if (!track.isDrag && !track.isFree) updateLap(q.index); else state.trackIndex = q.index;
 
@@ -650,7 +671,7 @@ function tick(dt, input) {
     state.upsideTimer += dt;
     if (state.upsideTimer > 2.5) { state.upsideTimer = 0; resetCar(); }
   } else state.upsideTimer = 0;
-  if ((q.dist > 60 && !track.isFree) || b.position.y < track.height(b.position.x, b.position.z) - 3) resetCar();
+  if ((q.dist > 70 && !track.isFree) || b.position.y < track.height(b.position.x, b.position.z) - 3) resetCar();
 
   // Tyre smoke & skid marks
   const scrub = vehicle.tyreScrub();
@@ -668,7 +689,12 @@ function tick(dt, input) {
     const hp = w.raycastResult.hitPointWorld;
     const driven = vehicle.driven.includes(i);
     // Driven tyres mark (and smoke) from wheelspin, the hand-braked rears from locking, the others from sliding
-    const strength = driven || (i >= 2 && handbrakeOn) ? scrub : (w.sliding ? Math.min(1, vehicle.lateralSlip / 6) : 0);
+    let strength = driven || (i >= 2 && handbrakeOn) ? scrub : (w.sliding ? Math.min(1, vehicle.lateralSlip / 6) : 0);
+    // Braking at the limit: locked tyres lay thick black lines, ABS leaves faint broken stripes
+    if (vehicle.brakeForce > 0 && Math.abs(vehicle.speed) > 3) {
+      if (vehicle.locked && !SPEC.abs) strength = Math.max(strength, 0.85);
+      else if (vehicle.absActive) strength = Math.max(strength, (Math.floor(state.time * 9) % 2) ? 0.32 : 0);
+    }
     const onTarmac = !state.offroad;
     skids.add(i, hp.x, hp.z, rx, rz, i >= 2 ? SPEC.tyreWidthRear : SPEC.tyreWidthFront, onTarmac ? strength : 0, hp.y);
     if (driven && onTarmac && smokeAmt > 0) {
@@ -707,6 +733,7 @@ function tick(dt, input) {
   });
   updateProgress();
   syncNosUi();
+  hud.tyres(vehicle.tyreTemp, vehicle.tyreGrip, SPEC.tyreType);
 }
 
 // ---------------- Lap progress ----------------
@@ -831,10 +858,10 @@ function buildMenu() {
   });
   $('btn-nos').addEventListener('pointerdown', (e) => { e.preventDefault(); toggleNos(); });
   // Hand brake: hold to pull (multi-touch safe: tracks its own pointers)
-  const hbBtn = $('btn-hb'), hbPtrs = new Set();
-  const hbSet = () => { const was = handbrakeOn; handbrakeOn = hbPtrs.size > 0; if (handbrakeOn && !was) haptic(20); };
-  hbBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); hbPtrs.add(e.pointerId); hbBtn.setPointerCapture?.(e.pointerId); hbSet(); });
-  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) hbBtn.addEventListener(ev, (e) => { hbPtrs.delete(e.pointerId); hbSet(); });
+  holdTracker($('btn-hb'), {
+    onChange: (vals) => { const was = handbrakeOn; handbrakeOn = vals.length > 0; if (handbrakeOn && !was) haptic(20); },
+    register: (t) => controls.trackers.push(t),
+  });
   setCam(state.camMode, false);
   $('btn-reset').addEventListener('click', resetCar);
   $('btn-start').addEventListener('click', crank);
@@ -892,12 +919,18 @@ function buildWorld() {
   smoke = new TyreSmoke(scene, HIGH ? 700 : 360, SUN_DIR);
   darkSmoke = new TyreSmoke(scene, 260, SUN_DIR, { dark: true });
   smoke.setViewportHeight(window.innerHeight * renderer.getPixelRatio());
-  skids = new SkidMarks(scene);
+  skids = new SkidMarks(scene, HIGH ? 3600 : 1800);
   // Driver's eye and the hood cam, from the car's own measurements (ground height, metres behind the front axle)
   const y0 = -SPEC.cgHeight - (SPEC.rideDrop || 0);
   COCKPIT_EYE.set(SPEC.eye[0], y0 + SPEC.eye[1], vehicle.frontAxleZ + SPEC.eye[2]);
-  HOOD_EYE.set(SPEC.hood[0], y0 + SPEC.hood[1], vehicle.frontAxleZ + SPEC.hood[2]);
+  // Hood cam: on the scuttle just ahead of the windscreen, looking down the bonnet — anything
+  // that sticks out of it (blowers, injector hats, stacks, turbos) sits right in the view
+  const hoodTop = (SPEC.bay && SPEC.bay.hood) || 0.95;
+  HOOD_EYE.set(0, y0 + hoodTop + 0.46, vehicle.frontAxleZ + SPEC.eye[2] * 0.62);
+  // Bumper cam: in the grille, a hand's width off the road
+  BUMPER_EYE.set(0, y0 + 0.5, vehicle.bodyZFront - 0.08);
   hud.setRange(SPEC.redlineRpm);
+  controls.setGearCount(SPEC.gears.length);   // H-pattern for a 1-8 speed manual
   // Collisions → sound + haptics
   vehicle.body.addEventListener('collide', (e) => {
     const v = Math.abs(e.contact.getImpactVelocityAlongNormal());
@@ -969,6 +1002,7 @@ async function onGo(fromRace = false) {
   applySettings();
   menu.classList.remove('show', 'show-settings');
   document.body.classList.add('playing');
+  controls.releaseAll();
   state.paused = false;
   audio.resume();
   last = performance.now();
@@ -992,6 +1026,7 @@ async function onGo(fromRace = false) {
 
 function pause(on) {
   if (on) {
+    controls.releaseAll();   // nothing stays pressed behind the menu
     state.paused = true;
     $('btn-go').textContent = 'RESUME';
     $('menu-sub').textContent = 'PAUSED';
@@ -1030,7 +1065,7 @@ function seqShift(dir) {
     else if (d.autoDrive || g > 0) { d.autoDrive = false; d.requestGear(0, sp); }
     else if (g === 0) ok = d.requestGear(-1, sp);
   } else if (dir > 0) {
-    if (g === -1) ok = d.requestGear(0, sp); else if (g < 5) ok = d.requestGear(g + 1, sp);
+    if (g === -1) ok = d.requestGear(0, sp); else if (g < SPEC.gears.length) ok = d.requestGear(g + 1, sp);
   } else if (g > 1) ok = d.requestGear(g - 1, sp);
   else if (g === 1) ok = d.requestGear(0, sp);
   else if (g === 0) ok = d.requestGear(-1, sp);
@@ -1041,9 +1076,10 @@ function syncSeqLabels() {
   if (!SEQ || !vehicle) return;
   const d = vehicle.drivetrain, g = d.gear;
   const name = (x) => (x === -1 ? 'R' : x === 0 ? 'N' : SPEC.transType === 'auto' ? 'D' : String(x));
-  const up = SPEC.transType === 'auto' ? (g === -1 ? 0 : 1) : Math.min(5, g + 1);
+  const top = SPEC.gears.length;
+  const up = SPEC.transType === 'auto' ? (g === -1 ? 0 : 1) : Math.min(top, g + 1);
   const down = SPEC.transType === 'auto' ? (d.autoDrive || g > 0 ? 0 : -1) : Math.max(-1, g - 1);
-  $('seq-up-l').textContent = g >= 5 || (SPEC.transType === 'auto' && d.autoDrive) ? '—' : name(up);
+  $('seq-up-l').textContent = g >= top || (SPEC.transType === 'auto' && d.autoDrive) ? '—' : name(up);
   $('seq-down-l').textContent = g === -1 ? '—' : name(down);
 }
 for (const [id, dir] of [['seq-up', 1], ['seq-down', -1]]) {
@@ -1057,9 +1093,26 @@ const pregame = new PreGame({
   onChange: () => saveSetup(),
   onRace: () => race(),
   onSettings: () => openSettings(),
+  // A saved full-car build: switch to its car, fit its engine/gearbox/drivetrain and its tunes
+  onLoadPreset: (p) => {
+    const id = p.car;
+    if (!CARS[id]) return;
+    setup.car = id;
+    builds[id] = p.build ? sanitize(p.build, CARS[id].build) : null;
+    try {
+      if (builds[id]) localStorage.setItem(buildKey(id), JSON.stringify(builds[id]));
+      else localStorage.removeItem(buildKey(id));
+    } catch (e) { /* private mode */ }
+    setup.tunes[id] = { ...setup.tunes[id], ...p.tune };
+    Object.assign(setup, sanitizeSetup(setup));
+    saveSetup();
+    pregame.setup = setup;
+    pregame.setBuilds(builds);
+    haptic(15);
+  },
   onEngine: () => {
     const id = setup.car, c = CARS[id];
-    garage.setCar({ base: c.base, stock: c.build, current: builds[id], name: c.name, fwd: c.base.drive === 'FWD' });
+    garage.setCar({ base: c.base, stock: c.build, current: builds[id], name: c.name, fwd: c.base.drive === 'FWD', carId: id, tune: setup.tunes[id] });
     pregame.hide();
     garage.show();
   },

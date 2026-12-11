@@ -40,17 +40,17 @@ const DRAG_RUNUP = 90, DRAG_SHUTDOWN = 900;
 
 const DEFS = {
   classic: {
-    layout: LAYOUT, closed: true, half: 7, seed: 1979, gantry: 'ARIEL RACEWAY  ·  START / FINISH',
+    layout: LAYOUT, closed: true, half: 10, seed: 1979, gantry: 'ARIEL RACEWAY  ·  START / FINISH',
     stands: [[180, 1, 90], [360, 1, 110], [550, 1, 90]], pit: [330, -1],
     clear: [[-400, 430, -70, 200]],
   },
   ring: {
-    layout: RING, closed: true, half: 6.5, seed: 1927, gantry: 'NÜRBURGRING LITE  ·  START / FINISH',
+    layout: RING, closed: true, half: 9.5, seed: 1927, gantry: 'NÜRBURGRING LITE  ·  START / FINISH',
     hills: RING_HILLS, stands: [[140, 1, 90], [300, 1, 110]], pit: [230, -1],
     clear: [[-420, 520, -70, 200]],
   },
   drag: {
-    layout: [[-DRAG_RUNUP, 0], [DRAG_LENGTH + DRAG_SHUTDOWN, 0]], closed: false, half: 6.5, seed: 1320,
+    layout: [[-DRAG_RUNUP, 0], [DRAG_LENGTH + DRAG_SHUTDOWN, 0]], closed: false, half: 9.5, seed: 1320,
     gantry: 'QUARTER MILE  ·  FINISH', drag: true,
     stands: [[40, 1, 100], [40, -1, 100], [400, 1, 90]], pit: null,
     clear: [[-160, DRAG_LENGTH + DRAG_SHUTDOWN + 60, -75, 75]],
@@ -71,9 +71,12 @@ export function trackOutline(id, n = 220) {
   return Array.from({ length: n }, (_, i) => { const p = curve.getPointAt(i / (def.closed ? n : n - 1)); return [p.x, p.z]; });
 }
 
-export const ROAD_HALF = 7;
+// BUILD 17: roads ~40-45 % wider (classic 14 → 20 m, ring 13 → 19 m, drag strip 13 → 19 m) with
+// wider gravel run-off, so big-power cars have room to be caught and drifted
+export const ROAD_HALF = 10;
 const CURB_W = 1.3;
-const WALL_OFFSET = 16;
+export const VERGE_W = 3.4;          // gravel run-off beyond the curbs
+const RUNOFF = 12;                   // circuits: road edge → barrier (was 9)
 const SPACING = 2;
 const WALL_CHUNK = 24;          // barrier panels per physics body
 export const TERRAIN_GROUP = 2;   // collision group of the heightfield (see vehicle.js)
@@ -111,6 +114,10 @@ export class Track {
     this.isDrag = !!def.drag;
     this.isFree = !!def.free;
     this.half = def.half;
+    this.vergeW = VERGE_W;
+    this.curbW = CURB_W;
+    // Barrier line: a long run-off on the circuits, a few metres off the drag strip's edge
+    this.wallOff = this.isDrag ? def.half + 4.5 : def.half + RUNOFF;
     this.hills = def.hills || null;
     const pts = def.layout.map(([x, z]) => new THREE.Vector3(x, 0, z));
     const curve = this.closed ? new THREE.CatmullRomCurve3(pts, true, 'centripetal') : new THREE.LineCurve3(pts[0], pts[1]);
@@ -439,9 +446,20 @@ export class Track {
     const gravel = canvasTexture(128, 128, (ctx, w, h) => noiseFill(ctx, w, h, '#8f8670', 0.35, this.rand, 9000), 1, 1);
     const verge = new THREE.MeshStandardMaterial({ map: gravel, roughness: 1 });
     for (const s of [-1, 1]) {
-      const m = new THREE.Mesh(this.ribbon(s * (H + CURB_W), s * (H + CURB_W + 2.2), 0.012, 4), verge);
+      const m = new THREE.Mesh(this.ribbon(s * (H + CURB_W), s * (H + CURB_W + VERGE_W), 0.012, 4), verge);
       m.receiveShadow = true;
       this.group.add(m);
+    }
+
+    // Lane markings: a worn, dashed centre line (3 m paint / 3 m gap) on the circuits
+    if (this.closed) {
+      const dash = new THREE.Mesh(
+        this.ribbon(-0.09, 0.09, 0.024, 8, (k) => (k % 3) !== 2),
+        new THREE.MeshStandardMaterial({ color: 0xe9e9e4, roughness: 0.65, transparent: true, opacity: 0.72, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -2 }),
+      );
+      dash.receiveShadow = true;
+      this.group.add(dash);
     }
   }
 
@@ -497,7 +515,7 @@ export class Track {
     const N = this.N;
     const step = 4;                     // 8 m panels
     const transforms = [];
-    const off = this.isDrag ? this.half + 3 : WALL_OFFSET;
+    const off = this.wallOff;
     const ends = [];
     for (const side of [-1, 1]) {
       let prev = null;
@@ -658,7 +676,7 @@ export class Track {
       return g;
     };
     const at = (along) => this.wrap(this.startIndex + Math.round(along / this.ds));
-    const off = (this.isDrag ? this.half + 3 : WALL_OFFSET) + 3;
+    const off = this.wallOff + 3;
     for (const [along, side, len] of this.def.stands) this.placeAlong(at(along), side, off, mkStand(len));
 
     if (!this.def.pit) return;
@@ -678,7 +696,7 @@ export class Track {
     pit.castShadow = true;
     const pitG = new THREE.Group();
     pitG.add(pit);
-    this.placeAlong(at(this.def.pit[0]), this.def.pit[1], WALL_OFFSET + 5, pitG);
+    this.placeAlong(at(this.def.pit[0]), this.def.pit[1], this.wallOff + 5, pitG);
   }
 
   // ---------------------------------------------------------------- drag strip furniture
@@ -713,7 +731,7 @@ export class Track {
       post.position.y = 1.2;
       g.add(post);
       const i = this.wrap(this.startIndex + Math.round(along / this.ds));
-      this.placeAlong(i, side, H + 3.6, g);
+      this.placeAlong(i, side, this.wallOff + 0.8, g);
       g.rotation.y += Math.PI / 2;   // face the approaching car
     };
     sign('60 FT', 18.29); sign('330 FT', 100.58); sign('1/8 MILE', 201.17); sign('1000 FT', 304.8); sign('1/4 MILE', DRAG_LENGTH);

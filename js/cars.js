@@ -17,7 +17,7 @@ export const CARS = {
   charger: {
     name: "1979 Dodge Charger", short: 'CHARGER', tag: '700 HP · RWD · BLOWN HEMI V8',
     blurb: 'Drift-happy muscle. Skinny tyres, big lope, the rear always wants to come round.',
-    base: { ...CHARGER_SPEC, drive: 'RWD', model: 'charger', audio: 'hemi', powerSlide: true, turnInAssist: 1.6,
+    base: { ...CHARGER_SPEC, drive: 'RWD', diff: 'lsd', downforce: 0, model: 'charger', audio: 'hemi', powerSlide: true, turnInAssist: 1.6,
       eye: [-0.36, 1.19, 2.1], hood: [0, 1.03, -0.7], transK: 1,
       bay: { L: 8.5, cyl: 8, hood: 0.92, u: 0.28 } },   // engine bay: what fits under the bonnet, where the bonnet is
     build: STOCK,
@@ -42,7 +42,7 @@ export const CARS = {
       maxBrakeForce: 26000, brakeBiasFront: 0.6, handbrakeTorque: 3600, wheelieTorque: 0,
       dragCoefficient: 0.27, frontalArea: 2.2, rollingResistance: 0.012,
       maxSteer: 0.64, steerSpeedFalloff: 27,
-      drive: 'AWD', model: 'gtr', audio: 'vr38', powerSlide: false, turnInAssist: 1.9,
+      drive: 'AWD', diff: 'lsd', awdSplit: 0.3, downforce: 0.35, model: 'gtr', audio: 'vr38', powerSlide: false, turnInAssist: 1.9,
       eye: [-0.37, 1.1, 1.72], hood: [0, 0.98, -0.62], bay: { L: 4.5, cyl: 8, hood: 0.86, u: 0.05 },
     },
     build: calibrated({
@@ -70,7 +70,7 @@ export const CARS = {
       maxBrakeForce: 12500, brakeBiasFront: 0.7, handbrakeTorque: 2600, wheelieTorque: 0,
       dragCoefficient: 0.29, frontalArea: 2.2, rollingResistance: 0.011,
       maxSteer: 0.6, steerSpeedFalloff: 20,
-      drive: 'FWD', model: 'sentra', audio: 'mr20', powerSlide: false, turnInAssist: 0.75,
+      drive: 'FWD', diff: 'open', downforce: 0, model: 'sentra', audio: 'mr20', powerSlide: false, turnInAssist: 0.75,
       eye: [-0.37, 1.18, 1.7], hood: [0, 1.06, -0.55], bay: { L: 2.6, cyl: 6, hood: 0.92, u: -0.15 },
     },
     build: calibrated({
@@ -99,7 +99,7 @@ export const CARS = {
       maxBrakeForce: 30000, brakeBiasFront: 0.62, handbrakeTorque: 3600, wheelieTorque: 0,
       dragCoefficient: 0.3, frontalArea: 2.35, rollingResistance: 0.012,
       maxSteer: 0.62, steerSpeedFalloff: 26,
-      drive: 'AWD', model: 'amg', audio: 'm177', powerSlide: false, turnInAssist: 1.7, abs: true,
+      drive: 'AWD', diff: 'lsd', awdSplit: 0.35, downforce: 0.25, model: 'amg', audio: 'm177', powerSlide: false, turnInAssist: 1.7, abs: true,
       fastAuto: 0.12,             // the MCT's wet clutch shifts far quicker than a torque-converter auto
       eye: [-0.38, 1.13, 1.85], hood: [0, 1.0, -0.62], bay: { L: 6, cyl: 8, hood: 0.88, u: 0.1 },
     },
@@ -289,5 +289,6 @@ export function carSummary(carId, engine, build) {
   const car = CARS[carId];
   const ind = { na: 'NA', turbo: 'TURBO', sc: 'BLOWN', twin: 'TWINCHARGED' }[build.induction];
   const fuel = build.fuel && build.fuel !== 'gas' ? ` · ${build.fuel === 'nitro' ? 'NITRO' : build.fuel.toUpperCase()}` : '';
-  return `${Math.round(engine.peakHp)} HP · ${car.base.drive} · ${engine.dispL.toFixed(1)} L ${engine.name} ${ind}${fuel}`;
+  const drive = build.drive && build.drive !== 'stock' ? build.drive : car.base.drive;
+  return `${Math.round(engine.peakHp)} HP · ${drive} · ${engine.dispL.toFixed(1)} L ${engine.name} ${ind}${fuel}`;
 }

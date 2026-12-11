@@ -416,6 +416,17 @@ export class AudioEngine {
     for (let i = 1; i <= 5; i++) setTimeout(() => this.burst(0.08, { type: 'bandpass', freq: 2600 + Math.random() * 2500, q: 8, gain: 0.25 }), 120 + i * 90 + Math.random() * 60);
   }
 
+  /** Backfire: unburnt fuel lighting off in the headers — a sharp pop with a low thump. */
+  backfire(k = 1) {
+    if (!this.ready) return;
+    const now = this.ctx.currentTime;
+    if (now - (this.lastPop || 0) < 0.07) return;
+    this.lastPop = now;
+    this.burst(0.07 + 0.05 * k, { freq: 150 + Math.random() * 60, gain: 0.45 + 0.4 * k, q: 1.1, attack: 0.002 });
+    this.burst(0.05, { type: 'bandpass', freq: 1300 + Math.random() * 900, q: 1.4, gain: 0.25 + 0.25 * k, attack: 0.001 });
+    if (Math.random() < 0.5) setTimeout(() => this.burst(0.05, { freq: 190, gain: 0.3 * k + 0.15, q: 1.2, attack: 0.002 }), 55 + Math.random() * 60);
+  }
+
   /** Gears letting go: a sharp bang and a grinding scream. */
   transBreak() {
     if (!this.ready) return;

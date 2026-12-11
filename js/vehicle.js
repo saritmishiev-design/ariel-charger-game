@@ -4,6 +4,26 @@ import { Drivetrain, TCS_LEVELS } from './drivetrain.js';
 import { BRAKES, brakeFade, brakeHeat } from './brakes.js';
 
 const WHEELIE_BAR = 0.11;   // rad (~6.3°)
+// Braking dive: real cars nose down ~2-4° in a max stop (anti-dive geometry + bump stops). The
+// limiter keeps the chassis off the ground however strong the brakes are.
+const MAX_DIVE = 0.07;      // rad (~4°) ground-relative nose-down
+const ANTI_DIVE = 0.45;     // share of the braking pitch moment the front geometry reacts
+// Cap a tyre's load (vs its static share) as the grip/brake reference: a suspension spike on a
+// big bump or a hard dive can't turn into a 5 g brake or a launch out of the ground
+const LOAD_CAP_F = 1.9, LOAD_CAP_R = 2.4;
+const AMBIENT_T = 30;
+// Tyre grip vs temperature: [cold limit °C, window start, window end, hot limit, cold grip, hot grip]
+const TYRE_WINDOW = {
+  street: [AMBIENT_T, 45, 95, 150, 0.95, 0.86],
+  slick: [AMBIENT_T, 75, 110, 150, 0.88, 0.84],
+  drag: [AMBIENT_T, 55, 120, 165, 0.92, 0.86],
+};
+export function tyreGripAt(type, T) {
+  const [c, a, b, h, cg, hg] = TYRE_WINDOW[type] || TYRE_WINDOW.street;
+  if (T < a) return cg + (1 - cg) * clamp((T - c) / (a - c), 0, 1);
+  if (T > b) return 1 - (1 - hg) * clamp((T - b) / (h - b), 0, 1);
+  return 1;
+}
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 
 export class Vehicle {
@@ -23,6 +43,12 @@ export class Vehicle {
     // Driven wheels (0/1 front, 2/3 rear)
     this.drive = spec.drive || 'RWD';
     this.driven = this.drive === 'FWD' ? [0, 1] : this.drive === 'AWD' ? [0, 1, 2, 3] : [2, 3];
+    this.diff = spec.diff || 'lsd';                    // open / lsd / locked (welded)
+    this.awdSplit = clamp(spec.awdSplit ?? 0.4, 0.1, 0.7);   // AWD: front share of the drive torque
+    const g = 9.81;
+    const sf = spec.mass * g * spec.frontWeight / 2, sr = spec.mass * g * (1 - spec.frontWeight) / 2;
+    this.staticLoad = [sf, sf, sr, sr];
+    this.loadCap = [sf * LOAD_CAP_F, sf * LOAD_CAP_F, sr * LOAD_CAP_R, sr * LOAD_CAP_R];
 
     const body = new CANNON.Body({ mass: spec.mass, material: materials.chassis });
     // Lowered suspension drops the whole body (rideDrop) relative to the wheels
@@ -88,9 +114,10 @@ export class Vehicle {
       [-tr, this.rearAxleZ, spec.frictionSlipRear],
       [tr, this.rearAxleZ, spec.frictionSlipRear],
     ];
-    for (const [x, z, fs] of pts) {
-      vehicle.addWheel({ ...base, frictionSlip: fs, chassisConnectionPointLocal: new CANNON.Vec3(x, connY, z) });
-    }
+    // Each spring can push at most ~6× its static load: a bottomed-out corner can't fire the car upward
+    pts.forEach(([x, z, fs], i) => {
+      vehicle.addWheel({ ...base, frictionSlip: fs, maxSuspensionForce: this.staticLoad[i] * 6, chassisConnectionPointLocal: new CANNON.Vec3(x, connY, z) });
+    });
     vehicle.addToWorld(world);
     this.vehicle = vehicle;
 
@@ -113,7 +140,14 @@ export class Vehicle {
     this.brakeTemp = 60;       // °C, one lump for the whole brake set
     this.brakeFade = 1;
     this.locked = false;
-    this.pitch = 0;            // nose-up angle (rad)        // seconds since/while scraping a barrier: stabilises the slide
+    this.pitch = 0;            // nose-up angle (rad)
+    this.dive = 0;             // ground-relative pitch from the suspension (rad, - = nose down)
+    this.brakeForce = 0;       // N of braking at the tyres this step (telemetry: lights, skids)
+    this.absActive = false;
+    // Tyre temperature per axle (°C) and the grip it gives (see TYRE_WINDOW)
+    this.tyreTemp = [50, 50];
+    this.tyreGrip = [tyreGripAt(spec.tyreType, 50), tyreGripAt(spec.tyreType, 50)];
+    this.latAcc = 0;
     this._fwd = new CANNON.Vec3();
     this._right = new CANNON.Vec3();
     this._tmp = new CANNON.Vec3();
@@ -203,20 +237,48 @@ export class Vehicle {
     // stall). AWD: the clutch opens and the rears are braked separately. FWD: the rears just lock.
     dtn.handbrake = hbOn && this.drive !== 'FWD' ? 1 : 0;
     const drv = this.driven;
-    const load = (i) => (wi[i].raycastResult.body ? wi[i].suspensionForce : 0);
-    let N = 0;
-    for (const i of drv) N += load(i);
+    const load = (i) => (wi[i].raycastResult.body ? Math.min(wi[i].suspensionForce, this.loadCap[i]) : 0);
+    const gripAx = (i) => this.tyreGrip[i < 2 ? 0 : 1];
     const mu = s.tyreMu * this.surfaceMu;
-    // Drag slicks: far more straight-line bite (driveMuK) than their cornering grip suggests
-    const F = dtn.step(dt, v, N, mu * (s.driveMuK || 1));
+    // Differential: an open diff sends equal torque to both wheels, so the lightly loaded inside
+    // wheel limits the axle (it spins first in a corner); a limited-slip diff shares most of the
+    // rest; a welded/locked axle uses both tyres fully (but scrubs and pushes in tight turns)
+    const axleN = (a, b) => {
+      const A = load(a), B = load(b), lo = Math.min(A, B), hi = Math.max(A, B);
+      return this.diff === 'open' ? 2 * lo : this.diff === 'locked' ? A + B : lo + hi - 0.45 * (hi - lo);
+    };
     // AWD with the hand brake pulled: the rears are locked, so only the fronts carry drive
     const hbAwd = hbOn && this.drive === 'AWD';
-    let Nd = 0;
-    for (const i of drv) if (!(hbAwd && i >= 2)) Nd += load(i);
+    let N;
+    // Brakes work on every wheel on its own: no diff or centre split while braking
+    const braking = input.brake > 0.05 && Math.abs(v) > 0.5;
+    this._braking = braking;
+    const Nf = (braking ? load(0) + load(1) : axleN(0, 1)) * gripAx(0), Nr = (braking ? load(2) + load(3) : axleN(2, 3)) * gripAx(2);
+    if (this.drive === 'FWD') N = Nf;
+    else if (this.drive === 'RWD') N = Nr;
+    else if (hbAwd || braking) N = hbAwd ? Nf : Nf + Nr;
+    else {
+      // Centre split: the axle asked for more than its share of grip spins first
+      const sf = this.awdSplit, strict = Math.min(Nf / sf, Nr / (1 - sf));
+      N = Math.min(Nf + Nr, 0.6 * strict + 0.4 * (Nf + Nr));
+    }
+    // Drag slicks: far more straight-line bite (driveMuK) than their cornering grip suggests — but
+    // only when driving: a braking drag slick grips like any other tyre
+    const F = dtn.step(dt, v, N, mu * (s.driveMuK || 1), mu);
+    const axleShare = (i) => {
+      if (this.drive !== 'AWD') return 1;
+      if (hbAwd) return i < 2 ? 1 : 0;
+      if (braking) { const f = load(0) + load(1), r = load(2) + load(3); return (i < 2 ? f : r) / Math.max(1, f + r); }
+      return i < 2 ? this.awdSplit : 1 - this.awdSplit;
+    };
     for (let i = 0; i < 4; i++) {
       const isDriven = drv.includes(i) && !(hbAwd && i >= 2);
-      this.vehicle.applyEngineForce(isDriven && Nd > 1 ? F * load(i) / Nd : 0, i);
+      const mate = i ^ 1, La = load(i), Lb = load(mate), ax = La + Lb;
+      // within an axle: torque goes by load (LSD / locked); an open diff splits it 50/50
+      const within = ax > 1 ? (this.diff === 'open' && !braking ? 0.5 : La / ax) : 0;
+      this.vehicle.applyEngineForce(isDriven && La > 1 ? F * axleShare(i) * within : 0, i);
     }
+    const Nd = N;
 
     // Wheelspin / lock-up eats lateral grip on the driven axle: power oversteer on the RWD car, power
     // understeer on the FWD one (both ends, a little, on AWD). The fall-off is progressive and never
@@ -225,9 +287,17 @@ export class Vehicle {
     const latFactor = Math.max(0.45, 1 / (1 + Math.pow(Math.max(0, sl - 0.08) * 2.0, 1.5)));
     // Hand brake: locked rears slide sideways easily → the tail swings out into a drift
     const hb = hbOn && Math.abs(v) > 3 ? 0.5 : 1;
-    const rearLat = this.drive === 'FWD' ? 1 : latFactor;
-    const frontLat = this.drive === 'RWD' ? 1 : latFactor;
-    wi[2].frictionSlip = wi[3].frictionSlip = s.frictionSlipRear * mu * rearLat * hb;
+    let rearLat = this.drive === 'FWD' ? 1 : latFactor;
+    let frontLat = this.drive === 'RWD' ? 1 : latFactor;
+    if (this.drive === 'AWD') {
+      // A rear-biased split lets the tail go first under power (and a front-biased one pushes)
+      const lost = 1 - latFactor;
+      rearLat = clamp(1 - lost * clamp((1 - this.awdSplit) * 2, 0.4, 1.6), 0.4, 1);
+      frontLat = clamp(1 - lost * clamp(this.awdSplit * 2, 0.4, 1.6), 0.4, 1);
+    }
+    // A welded axle spinning both tyres steps out harder than one with a diff
+    if (this.diff === 'locked' && this.drive !== 'FWD' && latFactor < 0.97) rearLat = Math.max(0.4, rearLat - 0.08);
+    wi[2].frictionSlip = wi[3].frictionSlip = s.frictionSlipRear * mu * gripAx(2) * rearLat * hb;
     this.rearLoose = 1 - rearLat * hb;
     this.frontLoose = 1 - frontLat;
 
@@ -272,14 +342,14 @@ export class Vehicle {
     this.slideAngle = slideAngle;
     const ang = TCS_LEVELS[dtn.tractionControl ? dtn.tcsLevel : 0].angle;
     dtn.stabilityCut = dtn.tractionControl ? clamp((slideAngle - ang) / 22, 0, dtn.tcsLevel >= 3 ? 1 : 0.75) : 0;
-    wi[0].frictionSlip = wi[1].frictionSlip = s.frictionSlipFront * mu * frontLat;
+    wi[0].frictionSlip = wi[1].frictionSlip = s.frictionSlipFront * mu * gripAx(0) * frontLat;
     // cannon caps each wheel's combined (drive × 0.5, side) impulse at load × frictionSlip, so a
     // huge drive force would silently eat the tyre's cornering grip and spin a big-power car.
     // Grip lost to wheelspin is already modelled above (latFactor): give the drive force its own room.
     if (Nd > 1) for (const i of drv) {
       const Ni = load(i);
       if (Ni < 1) continue;
-      const fx = 0.5 * Math.abs(F) * Ni / Nd / Ni;
+      const fx = 0.5 * Math.abs(wi[i].engineForce) / Ni;
       wi[i].frictionSlip = Math.hypot(wi[i].frictionSlip, fx);
     }
 
@@ -293,8 +363,12 @@ export class Vehicle {
     const bias = s.brakeBiasFront;
     // Each wheel's brake is capped at what its tyre can grip: with ABS it holds right at the peak,
     // without (the Charger) the wheel locks and slides at ~85 %
+    // (the anti-dive torque below props the nose up, which hides that share of the load transfer from
+    // the springs: add it back, since the tyres still carry it)
+    const adN = ANTI_DIVE * this.brakeForce * s.cgHeight / (this.rearAxleZ - this.frontAxleZ) / 2;
+    const brakeLoad = (i) => (wi[i].raycastResult.body ? Math.min(this.loadCap[i], load(i) + (i < 2 ? adN : -adN)) : 0);
     const capped = (i, demand) => {
-      const cap = s.tyreMu * this.surfaceMu * load(i) * dt;
+      const cap = s.tyreMu * this.surfaceMu * gripAx(i) * Math.max(0, brakeLoad(i)) * dt;
       if (demand <= cap) return demand;
       this.locked = true;
       return cap * (s.abs ? 1 : 0.85);
@@ -302,13 +376,59 @@ export class Vehicle {
     this.locked = false;
     const fbD = this.drive === 'RWD' ? input.brake * s.maxBrakeForce * fade * bias * 0.5 * dt : 0;
     const rbD = this.drive === 'FWD' ? input.brake * s.maxBrakeForce * fade * (1 - bias) * 0.5 * dt : 0;
-    const fb = capped(0, fbD), fb1 = capped(1, fbD);
-    const rbService = Math.min(capped(2, rbD), capped(3, rbD));
+    let fb = capped(0, fbD), fb1 = capped(1, fbD);
+    let rbService = Math.min(capped(2, rbD), capped(3, rbD));
+    this.absActive = this.locked && !!s.abs;
+    // Whole-car limit: tyres can't decelerate the car harder than grip (+ downforce) allows —
+    // ~1.0-1.2 g on street tyres, ~1.6-1.9 g on slicks, never the 4-5 g a huge brake could ask for
+    const vSq = v * v;
+    const downforce = 0.5 * 1.225 * (s.downforce || 0) * vSq;
+    const aMax = (Math.min(s.tyreMu * this.surfaceMu, 1.9) * Math.max(this.tyreGrip[0], this.tyreGrip[1]) + downforce / (s.mass * 9.81)) * 9.81;
+    const fwdSign = v >= 0 ? 1 : -1;
+    const dtBrake = Math.max(0, -F * fwdSign);                    // driven-axle brake / engine braking
+    let svc = (fb + fb1 + 2 * rbService) / dt;
+    const room = Math.max(0, s.mass * aMax - dtBrake);
+    if (svc > room && svc > 1) {
+      const k = room / svc;
+      fb *= k; fb1 *= k; rbService *= k; svc = room;
+    }
     const rbHand = hbOn && !rwd ? s.handbrakeTorque / s.wheelRadius * 0.5 * dt : 0;
     this.vehicle.setBrake(fb, 0);
     this.vehicle.setBrake(fb1, 1);
     this.vehicle.setBrake(rbService + rbHand, 2);
     this.vehicle.setBrake(rbService + rbHand, 3);
+    const Fbrake = Math.abs(v) > 0.5 ? (input.brake > 0.02 ? svc + dtBrake : 0) : 0;
+    this.brakeForce = Fbrake;
+
+    // --- Pitch under braking. cannon applies each tyre's brake at the road, a full CoG height below
+    // the centre of mass, so a big brake would slam the nose down, bottom the front springs and
+    // trip over the front wheels. Real suspension reacts part of that moment through its
+    // geometry (anti-dive) and the bump stops stop the rest at a few degrees.
+    b.quaternion.vmult(this._right.set(1, 0, 0), this._right);
+    const pitchRate = b.angularVelocity.dot(this._right);
+    let lF = 0, lR = 0, nF = 0, nR = 0;
+    for (let i = 0; i < 4; i++) {
+      if (!wi[i].raycastResult.body) continue;
+      if (i < 2) { lF += wi[i].suspensionLength; nF++; } else { lR += wi[i].suspensionLength; nR++; }
+    }
+    const dive = nF && nR ? Math.atan2(lF / nF - lR / nR, this.rearAxleZ - this.frontAxleZ) : 0;
+    this.dive = dive;
+    let Tp = 0;
+    if (Fbrake > 0) Tp += ANTI_DIVE * Fbrake * s.cgHeight;
+    if (nF && nR && dive < -MAX_DIVE * 0.6) {
+      // progressive bump stop + damping of the nose-down rate (no rebound kick: it only ever resists)
+      const ex = -dive - MAX_DIVE * 0.6;
+      Tp += s.inertia.pitch * (260 * ex + 2600 * Math.max(0, ex - MAX_DIVE * 0.4) + 10 * Math.max(0, -pitchRate));
+    }
+    if (Tp > 0) {
+      b.quaternion.vmult(this._tmp.set(Tp, 0, 0), this._tmp);
+      b.torque.vadd(this._tmp, b.torque);
+    }
+    // Aero downforce (cars with wings / diffusers), straight down through the body
+    if (downforce > 1) {
+      b.quaternion.vmult(this._tmp.set(0, -downforce, 0), this._tmp);
+      b.applyForce(this._tmp);
+    }
 
     // --- Aero drag + rolling resistance
     const vel = b.velocity;
@@ -327,6 +447,35 @@ export class Vehicle {
       const k = Math.max(0, 1 - 6 * dt);
       b.angularVelocity.y *= k;
       b.angularVelocity.x *= k; b.angularVelocity.z *= k;
+    }
+
+    // Welded / locked axle: both wheels must turn at the same speed, so at parking-lot to medium
+    // speeds the inside tyre scrubs and the car resists turning (until the tyres are spinning)
+    if (this.diff === 'locked' && this.drive !== 'FWD' && Math.abs(v) > 1 && Math.abs(v) < 30 && latFactor > 0.9) {
+      b.angularVelocity.y *= Math.max(0, 1 - dt * 0.9 * (1 - Math.abs(v) / 30));
+    }
+
+    // --- Tyre temperatures (front / rear axle): heat from wheelspin, sliding, cornering load and
+    // braking; cooled by the air (more at speed). Grip follows each tyre's working window.
+    {
+      const va = Math.abs(v), T = this.tyreTemp;
+      const latA = Math.abs(b.angularVelocity.y * v);
+      this.latAcc = latA;
+      const corner = Math.min(2.2, latA / 9.81) * va * 0.11;
+      const slideHeat = Math.abs(vLat) * s.mass * 9.81 * 0.5 * 9e-5;
+      const spinHeat = Math.abs(dtn.wheelW * s.wheelRadius - v) * Math.abs(F) * 8.75e-5;
+      const brk = this.brakeForce * va * 2.4e-6 * (this.locked && !s.abs ? 3 : 1);
+      const fDriven = this.drive !== 'RWD', rDriven = this.drive !== 'FWD';
+      const share = this.drive === 'AWD' ? [this.awdSplit, 1 - this.awdSplit] : [1, 1];
+      const heat = [
+        va * 0.015 + corner + slideHeat * 0.6 + brk * s.brakeBiasFront + (fDriven ? spinHeat * share[0] : 0),
+        va * 0.015 + corner * 0.9 + slideHeat + brk * (1 - s.brakeBiasFront) + (rDriven ? spinHeat * share[1] : 0) + (hbOn && va > 2 ? va * 0.2 : 0),
+      ];
+      for (let a = 0; a < 2; a++) {
+        T[a] += (Math.min(heat[a], 45) - (T[a] - AMBIENT_T) * (0.02 + 0.0016 * va)) * dt;
+        T[a] = clamp(T[a], AMBIENT_T - 5, 190);
+        this.tyreGrip[a] = tyreGripAt(s.tyreType, T[a]);
+      }
     }
 
     // Telemetry for audio/effects

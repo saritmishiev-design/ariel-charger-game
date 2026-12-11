@@ -156,6 +156,29 @@ export class HUD {
     set(this.hBr, brake, false);
   }
 
+  /** Tyre temperature / grip per axle: a coloured dot (blue cold → green → red hot) and grip %. */
+  tyres(temp, grip, type) {
+    if (!this.tyreEl) {
+      this.tyreEl = document.getElementById('tyrebar');
+      if (!this.tyreEl) return;
+      this.tyreParts = [...this.tyreEl.querySelectorAll('.ty')].map(e => ({ dot: e.querySelector('i'), t: e.querySelector('b'), g: e.querySelector('em') }));
+      this.tyreShown = '';
+    }
+    const key = `${Math.round(temp[0] / 2)}|${Math.round(temp[1] / 2)}|${Math.round(grip[0] * 100)}|${Math.round(grip[1] * 100)}`;
+    if (key === this.tyreShown) return;
+    this.tyreShown = key;
+    const win = { street: [45, 95], slick: [75, 110], drag: [55, 120] }[type] || [45, 95];
+    for (let a = 0; a < 2; a++) {
+      const T = temp[a], P = this.tyreParts[a];
+      const col = T < win[0] ? '#4aa8ff' : T <= win[1] ? '#5fe08a' : T < win[1] + 25 ? '#ffb347' : '#ff3b30';
+      P.dot.style.background = col;
+      P.dot.style.boxShadow = `0 0 6px ${col}`;
+      P.t.textContent = `${Math.round(T)}°`;
+      P.g.textContent = `${Math.round(grip[a] * 100)}%`;
+      P.g.className = grip[a] < 0.94 ? 'low' : '';
+    }
+  }
+
   toast(msg, secs = 2) {
     this.toastEl.textContent = msg;
     this.toastEl.classList.add('show');

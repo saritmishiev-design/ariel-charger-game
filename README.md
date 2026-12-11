@@ -6,6 +6,29 @@ Nissan GT-R and a 2023 Nissan Sentra, three tracks and a pre-race tuning garage.
 
 **Play:** open the GitHub Pages URL on the phone → browser menu → **Add to Home Screen** → launch from the icon (full-screen, landscape, works offline).
 
+## What's new in BUILD 17
+- **No more stuck pedals:** GAS, BRAKE, CLUTCH, E-BRAKE and the touch-steer slider track every finger by its own
+  touch identifier. Lifting, sliding off the control, `touchcancel`, a lost `touchend` (healed by the next touch
+  anywhere), window blur, the app going to the background or opening the menu all reset them to 0 %.
+- **Braking flip fixed:** drag slicks' launch bite no longer applies to braking; tyre loads are capped against
+  suspension spikes; the front geometry has anti-dive and a progressive bump stop holds nose-dive to a few degrees;
+  springs can't fire the car upward when bottomed; total deceleration is capped by tyre grip + downforce
+  (~1.0–1.2 g street, ~1.6–1.9 g slicks). Tested: max carbon brakes at 140 % pressure from 420 km/h — no lift, no flip.
+- **Gearboxes:** pick **1 to 8 forward gears** (ratios respaced automatically, still tunable; the H-pattern grows
+  extra planes). **Top Fuel direct-drive** with a multi-disc centrifugal slipper clutch that locks up progressively.
+  **Billet / Pro-Extreme reinforcement** for any box: rated to 60,000 Nm.
+- **Drivetrain tuning:** convert to RWD / AWD / FWD, choose an Open, limited-slip or welded differential, and set
+  the AWD front/rear torque split.
+- **Build presets:** save and load whole cars (engine, gearbox, drivetrain, brakes, tyres, suspension).
+- **Cleaner home screen:** the performance bars moved into the Engine Builder, next to the dyno.
+- **Wider tracks:** roads ~40–45 % wider (Classic 20 m, Nürburgring Lite and the drag strip 19 m) with wider gravel
+  run-off and barriers moved back.
+- **Cameras:** chase (far / near), cockpit, hood (look down the bonnet past the blower) and bumper.
+- **Visual feedback:** brake lights with glow halos, brake discs glowing red → orange as they heat, backfires with
+  flame on big-power lifts and shifts, lock-up and ABS skid marks, a dashed centre line, a third far mountain range,
+  and a tyre temperature / grip gauge (tyres now have a working temperature window).
+- Tests: `node tools/tests/brake-test.mjs` (max-brake stops) and `node tools/tests/launch-test.mjs` (50,000+ Nm launches).
+
 ## Features
 - **Pre-race garage:** pick the **track** (Classic Track, Nürburgring Lite, 1/4 Mile Drag Strip) and the **car**, then
   toggle four tunes — **Forced induction** (stock / twin turbo), **Final drive** (short / stock / long),

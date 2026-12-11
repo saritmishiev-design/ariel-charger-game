@@ -2,6 +2,10 @@
 import { CARS, TRACKS, TUNES, TUNE_DEFAULT, carSpec, performance, carSummary, limits } from './cars.js';
 import { trackOutline } from './track.js';
 import { BRAKES, BRAKE_LIMITS } from './brakes.js';
+import { TRANS } from './build.js';
+
+const PRESET_KEY = 'charger.presets';
+const PRESET_MAX = 16;
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
@@ -59,7 +63,8 @@ function drawOutline(canvas, id) {
 }
 
 export class PreGame {
-  constructor({ setup, builds, onChange, onRace, onSettings, onEngine }) {
+  constructor({ setup, builds, onChange, onRace, onSettings, onEngine, onLoadPreset }) {
+    this.onLoadPreset = onLoadPreset;
     this.setup = setup;
     this.builds = builds;
     this.onChange = onChange;
@@ -127,10 +132,46 @@ export class PreGame {
     this.bBias = slider('bbias', 'Bias (front)', BRAKE_LIMITS.bias, (v) => `${Math.round(v * 100)}%`);
     this.brakeInfo = el('div', 'g-info');
     bk.appendChild(this.brakeInfo);
-    const bars = $('pg-bars');
-    for (const [k, label] of [['hp', 'POWER'], ['accel', 'ACCELERATION'], ['top', 'TOP SPEED'], ['grip', 'GRIP'], ['brake', 'BRAKING']]) {
-      bars.appendChild(el('div', `pg-bar bar-${k}`, `<span>${label}</span><div class="pg-track"><i></i><em></em></div><b></b>`));
-    }
+    // Full-car build presets
+    const pr = $('pg-presets');
+    const save = el('button', 'ghost pg-psave', '💾 SAVE THIS CAR AS A PRESET');
+    save.type = 'button';
+    save.addEventListener('click', () => this.savePreset());
+    pr.appendChild(save);
+    this.presetList = el('div', 'pg-plist');
+    pr.appendChild(this.presetList);
+    this.renderPresets();
+  }
+
+  // ---------------------------------------------------------------- build presets
+  static loadPresets() { try { return JSON.parse(localStorage.getItem(PRESET_KEY) || '[]').filter(p => p && CARS[p.car]).slice(0, PRESET_MAX); } catch (e) { return []; } }
+  static storePresets(list) { try { localStorage.setItem(PRESET_KEY, JSON.stringify(list.slice(0, PRESET_MAX))); } catch (e) { /* private mode */ } }
+
+  savePreset() {
+    const id = this.setup.car, car = CARS[id], custom = this.builds[id];
+    const { engine, build } = carSpec(id, this.setup.tunes[id], custom);
+    const def = `${car.short} · ${Math.round(engine.peakHp).toLocaleString('en-US')} HP · ${TRANS[build.trans].short}`;
+    let name = def;
+    try { const r = window.prompt('Name this build', def); if (r === null) return; name = r.trim().slice(0, 40) || def; } catch (e) { /* no prompt: default name */ }
+    const list = PreGame.loadPresets();
+    list.unshift({ name, car: id, build: custom ? JSON.parse(JSON.stringify(custom)) : null, tune: { ...this.setup.tunes[id] }, hp: Math.round(engine.peakHp), at: Date.now() });
+    PreGame.storePresets(list);
+    this.renderPresets();
+  }
+
+  renderPresets() {
+    const list = PreGame.loadPresets(), box = this.presetList;
+    box.innerHTML = list.length ? '' : '<p class="pg-blurb">No presets yet. Build a car (engine, gearbox, drivetrain, brakes, tyres, suspension), then save it here.</p>';
+    list.forEach((p, i) => {
+      const row = el('div', 'pg-preset', `<button type="button" class="pg-pload"><b></b><small></small></button><button type="button" class="pg-pdel" aria-label="Delete preset">✕</button>`);
+      row.querySelector('b').textContent = p.name;
+      row.querySelector('small').textContent = `${CARS[p.car].short} · ${p.hp ? `${p.hp.toLocaleString('en-US')} hp · ` : ''}${p.build ? 'custom engine' : 'factory engine'} · ${p.tune.tires} tyres · ${p.tune.susp}`;
+      row.querySelector('.pg-pload').addEventListener('click', () => this.onLoadPreset && this.onLoadPreset(p));
+      row.querySelector('.pg-pdel').addEventListener('click', () => {
+        const l = PreGame.loadPresets(); l.splice(i, 1); PreGame.storePresets(l); this.renderPresets();
+      });
+      box.appendChild(row);
+    });
   }
 
   changed() {
@@ -171,28 +212,11 @@ export class PreGame {
     document.querySelectorAll('#pg-tunes .pg-tune').forEach((row, i) => { row.querySelector('.pg-hint').textContent = hints[Object.keys(TUNES)[i]]; });
 
     const p = performance(spec, engine);
-    if (!this.stockPerf[carId]) {
-      // The tick marks the factory car (no engine build, no tunes)
-      const st = carSpec(carId, TUNE_DEFAULT, null);
-      this.stockPerf[carId] = performance(st.spec, st.engine);
-    }
-    const sp = this.stockPerf[carId];
     const vals = {
       hp: `${Math.round(p.hp)} hp`,
       accel: p.t100 ? `0–100 ${p.t100.toFixed(1)} s` : '—',
       top: `${Math.round(p.top)} km/h`,
-      grip: `${p.grip.toFixed(2)} g`,
-      brake: `100–0 ${p.stop100.dist.toFixed(1)} m`,
     };
-    for (const k of Object.keys(vals)) {
-      const row = document.querySelector(`.bar-${k}`);
-      row.querySelector('i').style.width = `${(p.bars[k] * 100).toFixed(1)}%`;
-      row.querySelector('em').style.left = `${(sp.bars[k] * 100).toFixed(1)}%`;
-      row.querySelector('b').textContent = vals[k];
-      const d = p.bars[k] - sp.bars[k];
-      row.classList.toggle('up', d > 0.004);
-      row.classList.toggle('down', d < -0.004);
-    }
     // Brake system readouts
     document.querySelectorAll('#pg-brakes [data-brake]').forEach(b => b.classList.toggle('on', b.dataset.brake === spec.brakeCompound));
     const bc = BRAKES[spec.brakeCompound];
@@ -208,12 +232,13 @@ export class PreGame {
     $('pg-stats').innerHTML = [
       L.engineLevel === 'blow' ? '<span class="warn">💥 Engine over its limit — it will blow</span>' : L.engineLevel === 'edge' ? '<span class="warn">⚠ Engine near its limit</span>' : '',
       L.transLevel === 'break' ? '<span class="warn">⚙ Gearbox too weak — a hard launch will shred it</span>' : L.transLevel === 'edge' ? '<span class="warn">⚠ Gearbox near its limit</span>' : '',
-      `<span class="chip">${carSummary(carId, engine, build)}</span>`,
+      `<span class="chip">${carSummary(carId, engine, build)} · ${build.gears.length}-SPD ${TRANS[build.trans].short.toUpperCase()}</span>`,
+      `<span><b>${vals.accel}</b></span>`,
       `<span>¼ mile <b>${p.quarter ? p.quarter.t.toFixed(2) : '—'} s</b></span>`,
-      `<span>torque <b>${Math.round(p.torque)} Nm</b></span>`,
+      `<span>top <b>${vals.top}</b></span>`,
       `<span>weight <b>${Math.round(spec.mass)} kg</b></span>`,
     ].join('');
-    $('pg-engine').textContent = custom ? `🔧 ENGINE BUILDER · ${Math.round(engine.peakHp)} HP CUSTOM BUILD` : '🔧 ENGINE BUILDER & DYNO';
+    $('pg-engine').textContent = custom ? `🔧 ENGINE BUILDER · ${Math.round(engine.peakHp).toLocaleString('en-US')} HP CUSTOM BUILD` : '🔧 ENGINE BUILDER · GEARBOX · DRIVETRAIN';
     $('pg-engine').classList.toggle('custom', !!custom);
     $('pg-race').textContent = `RACE ▶`;
     this.spec = spec;

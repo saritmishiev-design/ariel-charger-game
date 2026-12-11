@@ -3,13 +3,13 @@
 // the driving physics uses.
 import {
   STOCK, LIMITS, LAYOUTS, INDUCTION, TRANS, TIERS, FUELS, ENGINE_TYPES, RADIAL_CYL, layoutAllows, sanitize, engineModel,
-  deriveSpec, shiftSpeeds, balance, dragRun, topSpeed,
+  deriveSpec, shiftSpeeds, balance, dragRun, topSpeed, spaceGears, GEAR_RANGE, BILLET_RATING, DRIVES, DIFFS, AWD_SPLIT,
 } from './build.js';
-import { CARS } from './cars.js';
+import { CARS, carSpec, performance, TUNE_DEFAULT } from './cars.js';
 
 const $ = (id) => document.getElementById(id);
 const fmt = (x, d = 0) => x.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
-const GEAR_NAMES = ['1st', '2nd', '3rd', '4th', '5th'];
+const GEAR_NAMES = ['1st', '2nd', '3rd', '4th', '5th', '6th', '7th', '8th'];
 
 // ---------------------------------------------------------------- engine swap library
 // Everything that makes up an engine (as opposed to the chassis: gearbox, tyres). Swapping copies
@@ -30,7 +30,7 @@ export const ENGINE_LIBRARY = [
   { id: 'radial', name: 'R-2800 radial', sub: '18-cyl aero, 46 L', engine: { ...BASE_ENGINE, engine: 'radial', cyl: 18, bore: 146, stroke: 152, cr: 6.7, induction: 'sc', boost: 12, tier: 'forged' } },
   { id: 'thumper', name: 'Single-cylinder', sub: 'thumper', engine: { ...BASE_ENGINE, cyl: 1, layout: 'I', bore: 100, stroke: 90, cr: 11, induction: 'na' } },
   { id: 'promod', name: '3,000 HP Pro Mod', sub: '9.1 L V8 turbo', engine: { ...BASE_ENGINE, cyl: 8, layout: 'V', bore: 115, stroke: 110, cr: 8.5, induction: 'turbo', boost: 56, tier: 'promod' }, drive: { ...LENCO, final: 2.9, tireDia: 30 } },
-  { id: 'topfuel', name: 'Top Fuel Hemi', sub: 'nitromethane, 11,000 hp', engine: { ...BASE_ENGINE, cyl: 8, layout: 'V', bore: 106.4, stroke: 114.3, cr: 6.5, induction: 'sc', boost: 58, tier: 'topfuel', fuel: 'nitro', voice: 'topfuel' }, drive: { ...LENCO, final: 3.2, tireDia: 30 } },
+  { id: 'topfuel', name: 'Top Fuel Hemi', sub: 'nitromethane, 11,000 hp', engine: { ...BASE_ENGINE, cyl: 8, layout: 'V', bore: 106.4, stroke: 114.3, cr: 6.5, induction: 'sc', boost: 58, tier: 'topfuel', fuel: 'nitro', voice: 'topfuel' }, drive: { trans: 'direct', gears: [1.0], final: 3.2, tireDia: 30 } },
 ];
 
 const loadSaved = () => { try { return JSON.parse(localStorage.getItem('charger.engines') || '[]').slice(0, 12); } catch (e) { return []; } };
@@ -46,8 +46,10 @@ export class Garage {
   }
 
   /** Point the builder at a car: its base spec, factory build and current custom build. */
-  setCar({ base, stock, current, name, fwd = false }, silent = false) {
+  setCar({ base, stock, current, name, fwd = false, carId = null, tune = null }, silent = false) {
     this.base = base;
+    this.carId = carId;
+    this.tune = tune || TUNE_DEFAULT;
     this.stock = stock;
     this.fwd = fwd;
     this.applied = sanitize(current || stock, stock);
@@ -101,7 +103,8 @@ export class Garage {
       seg.appendChild(btn);
     }
     parent.appendChild(wrap);
-    this.controls.push(() => seg.querySelectorAll('button').forEach(btn => btn.classList.toggle('on', String(this.b[key]) === btn.dataset.v)));
+    const cur = () => (key === '_gears' ? this.b.gears.length : this.b[key]);
+    this.controls.push(() => seg.querySelectorAll('button').forEach(btn => btn.classList.toggle('on', String(cur()) === btn.dataset.v)));
     return seg;
   }
 
@@ -171,37 +174,66 @@ export class Garage {
     this.seg(ind, 'fuel', 'Fuel', Object.entries(FUELS).map(([k, f]) => [k, f.short]));
     this.indInfo = this.info(ind);
     // Transmission
-    const tr = this.card(left, 'TRANSMISSION');
+    const tr = this.card(left, 'TRANSMISSION', 'gearbox, gear count, reinforcement');
     this.seg(tr, 'trans', 'Type', Object.entries(TRANS).map(([k, t]) => [k, t.short]), (v) => {
+      // each box comes with its own ratios, respaced to the gear count you had; tune below
+      const n = TRANS[this.b.trans].fixed ? 5 : this.b.gears.length;
+      const T = TRANS[v];
       this.b.trans = v;
-      this.b.gears = TRANS[v].gears.slice();     // each box comes with its own ratios; tune below
-      this.b.final = TRANS[v].final;
+      this.b.gears = T.fixed || n === T.gears.length ? T.gears.slice() : spaceGears(n, T.gears[0], T.gears[T.gears.length - 1]);
+      this.b.final = T.final;
     });
+    this.gearSeg = this.seg(tr, '_gears', 'Forward gears', Array.from({ length: GEAR_RANGE[1] }, (_, i) => [i + 1, String(i + 1)]), (n) => {
+      if (TRANS[this.b.trans].fixed) return;
+      const g = this.b.gears;
+      // keep this box's 1st and top ratios and respace everything between them
+      const first = g.length > 1 ? g[0] : TRANS[this.b.trans].gears[0];
+      const top = g.length > 1 ? g[g.length - 1] : TRANS[this.b.trans].gears[TRANS[this.b.trans].gears.length - 1];
+      this.b.gears = spaceGears(n, first, top);
+    });
+    this.seg(tr, 'billet', 'Reinforcement', [['false', 'Standard'], ['true', 'Billet / Pro-Extreme']], (v) => { this.b.billet = v === true || v === 'true'; });
     this.trInfo = this.info(tr);
     const det = document.createElement('details');
     det.className = 'g-ratios';
     det.innerHTML = '<summary>Gear ratios &amp; final drive</summary>';
     tr.appendChild(det);
-    GEAR_NAMES.forEach((name, i) => this.slider(det, null, `${name} gear`, '', 2, {
+    this.ratioRows = GEAR_NAMES.map((name, i) => this.slider(det, null, `${name} gear`, '', 2, {
       range: LIMITS.gear,
-      get: () => this.b.gears[i],
+      get: () => this.b.gears[i] ?? 1,
       set: (v) => {
-        const g = this.b.gears;
+        const g = this.b.gears, n = g.length;
+        if (i >= n) return;
         g[i] = v;
         // Keep the box sane: every gear taller than the one below it
         for (let k = i - 1; k >= 0; k--) g[k] = Math.max(g[k], g[k + 1] + 0.05);
-        for (let k = i + 1; k < 5; k++) g[k] = Math.min(g[k], g[k - 1] - 0.05);
-        for (let k = 0; k < 5; k++) g[k] = Math.min(LIMITS.gear[1], Math.max(LIMITS.gear[0], Math.round(g[k] * 100) / 100));
+        for (let k = i + 1; k < n; k++) g[k] = Math.min(g[k], g[k - 1] - 0.05);
+        for (let k = 0; k < n; k++) g[k] = Math.min(LIMITS.gear[1], Math.max(LIMITS.gear[0], Math.round(g[k] * 100) / 100));
         this.syncControls();
       },
     }));
     this.slider(det, 'final', 'Final drive', ':1', 2);
+    // Drivetrain layout & differential
+    const dl = this.card(left, 'DRIVETRAIN', 'layout, differential, AWD torque split');
+    this.seg(dl, 'drive', 'Layout', Object.entries(DRIVES).map(([k, v]) => [k, k === 'stock' ? 'Stock' : v]));
+    this.seg(dl, 'diff', 'Differential', Object.entries(DIFFS));
+    this.splitRow = this.slider(dl, 'awdSplit', 'AWD split (front share)', '%', 0, {
+      range: [AWD_SPLIT[0] * 100, AWD_SPLIT[1] * 100, AWD_SPLIT[2] * 100],
+      get: () => Math.round((this.b.awdSplit || (this.base && this.base.awdSplit) || 0.4) * 100),
+      set: (v) => { this.b.awdSplit = v / 100; },
+    });
+    this.dlInfo = this.info(dl);
     // Tyres
     const ty = this.card(left, 'TYRES');
     this.slider(ty, 'tireFront', 'Front width', ' mm', 0);
     this.slider(ty, 'tireRear', 'Rear width', ' mm', 0);
     this.slider(ty, 'tireDia', 'Overall diameter', '″', 1);
     this.tyInfo = this.info(ty);
+
+    // Performance bars (moved off the pre-game screen), under the dyno
+    const right = this.el.querySelector('.g-right');
+    const perf = this.card(right, 'PERFORMANCE', 'acceleration, top speed, grip, braking');
+    this.perfEl = document.createElement('div');
+    perf.appendChild(this.perfEl);
 
     // Buttons
     $('g-back').addEventListener('click', () => { this.hide(); this.onClose && this.onClose(); });
@@ -223,6 +255,12 @@ export class Garage {
     show(this.rotorSeg, t === 'rotary');
     show(this.rotorRow, t === 'rotary');
     this.boostRow.style.display = this.b.induction === 'na' ? 'none' : '';
+    // Gear count / ratio rows for this box (a Top Fuel direct drive has exactly one)
+    const n = this.b.gears.length, fixed = !!TRANS[this.b.trans].fixed;
+    this.gearSeg.querySelectorAll('button').forEach(btn => { btn.disabled = fixed && +btn.dataset.v !== n; });
+    this.ratioRows.forEach((r, i) => { r.style.display = i < n ? '' : 'none'; });
+    const drive = this.b.drive === 'stock' ? (this.base && this.base.drive) : this.b.drive;
+    this.splitRow.style.display = drive === 'AWD' ? '' : 'none';
   }
 
   buildSwaps() {
@@ -277,11 +315,18 @@ export class Garage {
         (e.knockLimited ? `<span class="warn">⚠ Knock: timing pulled ${fmt(e.knockLoss * 100)}% — lower compression or boost</span>` : '<span class="ok">✓ No knock</span>') +
         (e.turbo ? '<span>Turbo lag: boost builds with revs and throttle</span>' : '');
     const ss = shiftSpeeds(spec);
-    this.trInfo.innerHTML = `<span>${tr.name} · shift <b>${fmt(tr.shiftTime * 1000)} ms</b>${b.trans === 'lenco' ? ' · no-lift, no cut' : ''}</span>` +
-      `<span>Rated <b>${fmt(spec.transRating)} Nm</b></span>${meter(trLoad)}` +
-      (trLoad > 1.05 ? '<span class="warn">⚙ Too much torque: a hard launch will shred this gearbox — fit the HD drag box or a Lenco</span>'
+    const nG = b.gears.length;
+    this.trInfo.innerHTML = `<span>${tr.name} · <b>${nG}</b>-speed${tr.slipper ? ' (direct)' : ''} · shift <b>${tr.slipper ? 'none' : `${fmt(tr.shiftTime * 1000)} ms`}</b>${b.trans === 'lenco' ? ' · no-lift, no cut' : ''}</span>` +
+      (tr.slipper ? '<span>Slipper clutch: centrifugal + timed stages lock up progressively down the track — no shifting, built to launch 11,000+ hp</span>' : '') +
+      `<span>Rated <b>${fmt(spec.transRating)} Nm</b>${b.billet ? ' · billet' : ''}</span>${meter(trLoad)}` +
+      (trLoad > 1.05 ? `<span class="warn">⚙ Too much torque: a hard launch will shred this gearbox — fit Billet / Pro-Extreme (${fmt(BILLET_RATING)} Nm), the HD drag box or a Lenco</span>`
         : trLoad > 0.9 ? '<span class="warn">⚠ Near the gearbox\'s limit</span>' : '<span class="ok">✓ Gearbox can take it</span>') +
       ss.map((v, i) => `<span class="chip">${GEAR_NAMES[i]} <b>${fmt(v)}</b></span>`).join('') + '<span class="muted">km/h at redline</span>';
+    const drv = spec.drive, diffTxt = { open: 'Open diff: the inside wheel spins first out of slow corners', lsd: 'Limited-slip: both wheels drive, predictable slides', locked: 'Welded: maximum traction and easy drifts, pushes in tight turns' }[spec.diff];
+    this.dlInfo.innerHTML = `<span><b>${drv}</b>${drv === 'AWD' ? ` · ${fmt(spec.awdSplit * 100)} / ${fmt(100 - spec.awdSplit * 100)} front / rear` : ''}${drv !== this.base.drive ? ` · converted from ${this.base.drive}` : ''}</span>` +
+      `<span>${diffTxt}</span>` +
+      (drv === 'AWD' ? `<span class="muted">${spec.awdSplit < 0.35 ? 'Rear-biased: the tail steps out under power' : spec.awdSplit > 0.5 ? 'Front-biased: safe, pushes wide under power' : 'Balanced split: maximum launch traction'}</span>` : '') +
+      (drv === 'FWD' && e.peakTorque > 2000 ? '<span class="warn">⚠ Huge torque through the fronts: torque steer and a lot of wheelspin</span>' : '');
     const bal = balance(spec), stockBal = this.base.frictionSlipRear / this.base.frictionSlipFront;
     const balTxt = bal < 1 ? '<span class="warn">⚠ Oversteer-prone: front out-grips the rear</span>'
       : bal < stockBal * 0.97 ? '<span>Lively balance</span>' : '<span class="ok">✓ Stable balance</span>';
@@ -298,6 +343,25 @@ export class Garage {
     $('g-apply').textContent = changed ? 'APPLY & DRIVE' : 'DRIVE';
     this.results(null);
     if (!this.running) this.drawDyno();
+    clearTimeout(this.perfTimer);
+    this.perfTimer = setTimeout(() => this.drawPerf(), 120);
+  }
+
+  /** Performance bars with the car's tunes (the old pre-game widget now lives here, by the dyno). */
+  drawPerf() {
+    if (!this.carId || !this.perfEl) return;
+    const { spec, engine } = carSpec(this.carId, this.tune, this.b);
+    const p = performance(spec, engine);
+    if (!this.stockPerf || this.stockPerf.id !== this.carId) {
+      const st = carSpec(this.carId, TUNE_DEFAULT, null);
+      this.stockPerf = { id: this.carId, p: performance(st.spec, st.engine) };
+    }
+    const sp = this.stockPerf.p;
+    const vals = { hp: `${fmt(p.hp)} hp`, accel: p.t100 ? `0–100 ${fmt(p.t100, 1)} s` : '—', top: `${fmt(p.top)} km/h`, grip: `${fmt(p.grip, 2)} g`, brake: `100–0 ${fmt(p.stop100.dist, 1)} m` };
+    this.perfEl.innerHTML = Object.entries({ hp: 'POWER', accel: 'ACCELERATION', top: 'TOP SPEED', grip: 'GRIP', brake: 'BRAKING' }).map(([k, label]) => {
+      const d = p.bars[k] - sp.bars[k];
+      return `<div class="pg-bar ${d > 0.004 ? 'up' : d < -0.004 ? 'down' : ''}"><span>${label}</span><div class="pg-track"><i style="width:${(p.bars[k] * 100).toFixed(1)}%"></i><em style="left:${(sp.bars[k] * 100).toFixed(1)}%"></em></div><b>${vals[k]}</b></div>`;
+    }).join('') + `<div class="g-info"><span>¼ mile <b>${p.quarter ? fmt(p.quarter.t, 2) : '—'} s</b></span><span>weight <b>${fmt(spec.mass)} kg</b></span><span class="muted">with your garage tunes · white tick = stock</span></div>`;
   }
 
   // ------------------------------------------------------------------ dyno graph

@@ -13,6 +13,7 @@ export const STOCK = Object.freeze({
   induction: 'sc', boost: 8,
   trans: 'manual', gears: [2.95, 1.94, 1.34, 1.0, 0.8], final: 3.23,
   tireFront: 225, tireRear: 275, tireDia: 27.0, tier: 'stock', voice: 'hemi', engine: 'piston', fuel: 'gas',
+  billet: false, drive: 'stock', diff: 'stock', awdSplit: 0,
 });
 
 export const LIMITS = {
@@ -38,13 +39,42 @@ export const INDUCTION = { na: 'Naturally aspirated', turbo: 'Turbocharged', sc:
 // is not a Charger's 5-speed); the drag boxes are built for any engine.
 // cut: drive is interrupted for shiftTime (clutch / ignition cut). The Lenco is a planetary box:
 // each gear is a clutch pack, so it shifts with no lift, no cut and no clutch — 0 ms.
+// direct: a Top Fuel car has no gearbox at all — the crank drives the rear end straight through a
+// multi-stage centrifugal slipper clutch that slips the whole way down the track and locks up
+// progressively (timer + rpm), so 11,000 hp is fed in rather than dumped.
 export const TRANS = {
   manual: { name: 'Manual', short: 'Manual', shiftTime: 0.25, gears: [2.95, 1.94, 1.34, 1.0, 0.8], final: 3.23, rating: 2100 },
   auto: { name: 'Automatic', short: 'Auto', shiftTime: 0.35, gears: [2.74, 1.54, 1.0, 0.8, 0.68], final: 3.23, rating: 1300 },
   dct: { name: 'Sequential DCT', short: 'DCT', shiftTime: 0.08, gears: [3.1, 2.1, 1.55, 1.2, 0.95], final: 3.55, rating: 1500 },
   drag: { name: 'Heavy-duty drag box', short: 'HD drag', shiftTime: 0.04, gears: [2.6, 1.8, 1.35, 1.1, 1.0], final: 4.1, rating: 7000, strong: true },
   lenco: { name: 'Lenco planetary', short: 'Lenco', shiftTime: 0, gears: [2.55, 1.82, 1.38, 1.13, 1.0], final: 3.0, rating: 12000, strong: true },
+  direct: { name: 'Top Fuel direct-drive (multi-disc slipper clutch)', short: 'TF Direct', shiftTime: 0, gears: [1.0], final: 3.2, rating: 60000, strong: true, fixed: 1, slipper: true },
 };
+// Billet / Pro-Extreme reinforcement: billet cases, gun-drilled shafts, REM-polished gears and a
+// huge clutch pack — any box survives at least this much input torque (Nm)
+export const BILLET_RATING = 60000;
+export const BILLET_KG = 35;
+export const GEAR_RANGE = [1, 8];
+export const DRIVES = { stock: 'Stock', RWD: 'RWD', AWD: 'AWD', FWD: 'FWD' };
+export const DIFFS = { stock: 'Stock', open: 'Open', lsd: 'LSD', locked: 'Welded' };
+export const AWD_SPLIT = [0.1, 0.7, 0.05];
+
+/**
+ * n forward ratios from `first` down to `top`, spaced the way real boxes are (big steps low down,
+ * closer at the top). One gear: the geometric middle.
+ */
+export function spaceGears(n, first, top) {
+  n = clamp(Math.round(n), GEAR_RANGE[0], GEAR_RANGE[1]);
+  if (n === 1) return [Math.round(Math.sqrt(first * top) * 100) / 100];
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const t = Math.pow(i / (n - 1), 0.82);
+    out.push(Math.round(first * Math.pow(top / first, t) * 100) / 100);
+  }
+  // keep every step at least 0.05 apart and inside the slider range
+  for (let i = 1; i < n; i++) out[i] = Math.min(out[i], out[i - 1] - 0.05);
+  return out.map(x => clamp(x, LIMITS.gear[0], LIMITS.gear[1]));
+}
 
 // Engine build tiers. strength: how hard the block can be pushed, as a multiple of the car's own
 // factory cylinder pressure (BMEP), with an absolute floor in bar; past it the engine is damaged
@@ -88,8 +118,14 @@ export function sanitize(b, stock = STOCK) {
   if (!INDUCTION[o.induction]) o.induction = stock.induction;
   if (!TRANS[o.trans]) o.trans = stock.trans;
   if (!TIERS[o.tier]) o.tier = 'stock';
-  const g = Array.isArray(o.gears) && o.gears.length === 5 ? o.gears : TRANS[o.trans].gears;
-  o.gears = g.map((x, i) => clamp(Number.isFinite(+x) ? +x : TRANS[o.trans].gears[i], LIMITS.gear[0], LIMITS.gear[1]));
+  const T = TRANS[o.trans];
+  let g = Array.isArray(o.gears) && o.gears.length >= GEAR_RANGE[0] && o.gears.length <= GEAR_RANGE[1] ? o.gears : T.gears;
+  if (T.fixed && g.length !== T.fixed) g = T.gears;
+  o.gears = g.map((x, i) => clamp(Number.isFinite(+x) ? +x : (T.gears[i] ?? 1), LIMITS.gear[0], LIMITS.gear[1]));
+  o.billet = !!o.billet;
+  if (!DRIVES[o.drive]) o.drive = 'stock';
+  if (!DIFFS[o.diff]) o.diff = 'stock';
+  o.awdSplit = +o.awdSplit ? clamp(+o.awdSplit, AWD_SPLIT[0], AWD_SPLIT[1]) : 0;
   return o;
 }
 
@@ -214,9 +250,14 @@ export function deriveSpec(base, input, stock = STOCK) {
   const b = sanitize(input, stock);
   const e = engineModel(b, stock);
   const stockEngine = engineModel(stock, stock);
+  // Drive layout swap: an AWD conversion adds a transfer case, front diff and shafts (~65 kg,
+  // mostly up front); taking AWD out saves it
+  const drive = b.drive === 'stock' ? base.drive : b.drive;
+  const awdKg = (drive === 'AWD' ? 1 : 0) - (base.drive === 'AWD' ? 1 : 0);
+  const extraKg = 65 * awdKg + (b.billet ? BILLET_KG : 0);
   // Mass and weight distribution: the engine sits ~90 % over the front axle
-  const mass = base.mass - stockEngine.mass + e.mass;
-  const frontKg = base.mass * base.frontWeight - stockEngine.mass * 0.9 + e.mass * 0.9;
+  const mass = base.mass - stockEngine.mass + e.mass + extraKg;
+  const frontKg = base.mass * base.frontWeight - stockEngine.mass * 0.9 + e.mass * 0.9 + 65 * awdKg * 0.6 + (b.billet ? BILLET_KG * 0.35 : 0);
   const r = b.tireDia * 0.0254 / 2;
   const t = TRANS[b.trans];
   const gripF = Math.pow(b.tireFront / stock.tireFront, 0.22);
@@ -239,7 +280,9 @@ export function deriveSpec(base, input, stock = STOCK) {
     torqueCurve: e.curve, boostCurve: e.turbo ? e.boostCurve : null,
     clutchMaxTorque: Math.max(base.clutchMaxTorque, e.peakTorque * 1.8),
     gears: b.gears.slice(), finalDrive: b.final,
-    transType: b.trans, shiftTime: t.shiftTime,
+    transType: b.trans, shiftTime: t.shiftTime, slipper: !!t.slipper, billet: b.billet,
+    drive, diff: b.diff === 'stock' ? (base.diff || 'lsd') : b.diff,
+    awdSplit: b.awdSplit || base.awdSplit || 0.4,
     induction: b.induction, cylinders: b.cyl, layout: b.layout,
     blower: e.blower, turbo: e.turbo,
     // Component limits (drivetrain.js breaks things past these)
@@ -249,7 +292,7 @@ export function deriveSpec(base, input, stock = STOCK) {
     launchRpm: Math.round(Math.min(Math.max(3500, e.peakTorqueRpm * 0.6), e.redline * 0.7) / 100) * 100,
     throttleTau: e.throttleTau, fuelWear: e.fuelWear, fuel: b.fuel, engineType: b.engine, engineName: e.name,
     dispL: e.dispL, engineMass: e.mass, rotors: b.rotors, voice: engineVoice(b), boostPeak: b.induction === 'na' ? 0 : b.boost,
-    transRating: t.strong ? t.rating : t.rating * (base.transK || 1),
+    transRating: Math.max(t.strong ? t.rating : t.rating * (base.transK || 1), b.billet ? BILLET_RATING : 0),
   };
 }
 
@@ -333,12 +376,13 @@ export function dragRun(spec, maxTime = 60, { failures = true } = {}) {
     // Manual-style shifting at the limiter for every non-automatic box
     // (shift on road-speed rpm: during a launch the engine sits on the limiter while the clutch slips)
     const roadRpm = v / s.wheelRadius * s.gears[d.gear - 1] * s.finalDrive * 30 / Math.PI;
-    if (s.transType !== 'auto' && d.gear < 5 && roadRpm > s.redlineRpm - 50 && shiftAt < 0) {
+    const topGear = s.gears.length;
+    if (s.transType !== 'auto' && d.gear < topGear && roadRpm > s.redlineRpm - 50 && shiftAt < 0) {
       shiftAt = t;
       if (s.transType === 'manual') { d.clutchPedal = 1; d.throttleInput = 0; } else d.requestGear(d.gear + 1, v);
     }
     if (shiftAt >= 0 && s.transType === 'manual') {
-      if (t - shiftAt > s.shiftTime * 0.5 && d.clutchPedal === 1 && d.gear < 5 && d.throttleInput === 0) { d.requestGear(d.gear + 1, v); d.throttleInput = 0.0001; }
+      if (t - shiftAt > s.shiftTime * 0.5 && d.clutchPedal === 1 && d.gear < topGear && d.throttleInput === 0) { d.requestGear(d.gear + 1, v); d.throttleInput = 0.0001; }
       if (t - shiftAt > s.shiftTime) { d.clutchPedal = Math.max(0, 1 - (t - shiftAt - s.shiftTime) / 0.12); d.throttleInput = 1; if (d.clutchPedal === 0) shiftAt = -1; }
     } else if (shiftAt >= 0 && t - shiftAt > s.shiftTime + 0.05) shiftAt = -1;
     const F = d.step(dt, v, driveLoad(a), s.tyreMu * (s.driveMuK || 1));

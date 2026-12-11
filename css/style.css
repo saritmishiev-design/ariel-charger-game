@@ -132,6 +132,17 @@ body.playing #controls #btn-hb { display: flex; }
   padding: 1px 10px; display: flex; align-items: baseline; gap: 5px; font-variant-numeric: tabular-nums;
 }
 #speed { font-size: 22px; font-weight: 800; min-width: 48px; text-align: right; }
+/* Tyre temperature / grip: two small chips under the speedo */
+#tyrebar { display: flex; gap: 6px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+#tyrebar .ty {
+  display: flex; align-items: center; gap: 3px; background: rgba(8, 8, 10, 0.5); border: 1px solid var(--line);
+  border-radius: 7px; padding: 1px 6px; font-size: 9.5px; color: var(--muted);
+}
+#tyrebar small { font-size: 8px; letter-spacing: 1px; }
+#tyrebar i { width: 7px; height: 7px; border-radius: 50%; background: #666; display: inline-block; }
+#tyrebar b { color: var(--text); font-weight: 700; min-width: 22px; text-align: right; }
+#tyrebar em { font-style: normal; color: #9fe8b4; min-width: 26px; text-align: right; }
+#tyrebar em.low { color: #ffb347; }
 #speedo small { color: var(--muted); font-size: 10px; letter-spacing: 1px; }
 
 #topbtns {
@@ -226,7 +237,8 @@ body.auto-clutch .manual-only { display: none; }
 
 #shifter {
   position: relative; pointer-events: auto; touch-action: none;
-  width: min(36vh, 150px); height: min(36vh, 150px); border-radius: 16px;
+  /* an n-speed H-pattern gets wider (6-8 speeds: four or five planes) */
+  width: calc(min(36vh, 150px) * max(1, var(--cols, 3) / 3.4)); height: min(36vh, 150px); border-radius: 16px;
   background: radial-gradient(circle at 50% 40%, #2a2a2e, #121214); border: 2px solid #4a4a50;
   box-shadow: inset 0 0 20px rgba(0,0,0,0.8), 0 6px 14px rgba(0,0,0,0.5);
   margin-bottom: 6px;

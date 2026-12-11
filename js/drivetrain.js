@@ -1,4 +1,4 @@
-// Engine + clutch + 5-speed gearbox + driven axle with tyre slip (rear, front or both for AWD).
+// Engine + clutch + 1-8 speed gearbox (or a Top Fuel direct drive) + driven axle with tyre slip (rear, front or both for AWD).
 // Pure math (no rendering) so it can be unit-tested in Node.
 
 const RAD2RPM = 60 / (2 * Math.PI);
@@ -108,7 +108,7 @@ export class Drivetrain {
   ratio(g = this.gear) {
     const s = this.spec;
     if (g === 0 || this.transBroken) return 0;
-    if (g === -1) return -s.reverse * s.finalDrive;
+    if (g === -1) return -(s.slipper ? 1 : s.reverse) * s.finalDrive;   // (a Top Fuel car's reverser: 1:1)
     return s.gears[g - 1] * s.finalDrive;
   }
 
@@ -203,11 +203,12 @@ export class Drivetrain {
     return true;
   }
 
-  tyre(w, v, N, mu) {
+  tyre(w, v, N, mu, muBrake = mu) {
     const r = this.spec.wheelRadius;
     const denom = Math.max(Math.abs(v), 3);
     const s = (w * r - v) / denom;
-    const muN = mu * N;
+    // Drag slicks' extra bite (driveMuK) only helps them push; a braking tyre has its normal grip
+    const muN = (s * (v < 0 ? -1 : 1) < 0 ? muBrake : mu) * N;
     return {
       s,
       F: muN * pac(s),
@@ -215,7 +216,26 @@ export class Drivetrain {
     };
   }
 
+  /**
+   * Top Fuel multi-disc slipper clutch: centrifugal levers clamp harder as the crank spins up
+   * (∝ rpm²), and timed stages add plate pressure over the run, so the clutch slips hard off the
+   * line and progressively locks up down the track. No pedal, no shifts.
+   */
+  slipperEngagement(dt) {
+    const s = this.spec;
+    if (this.gear === 0) { this.slipT = 0; return 0; }
+    const lr = s.launchRpm || LAUNCH_RPM, idle = s.idleRpm * 1.15;
+    const cf = clamp((this.rpm - idle) / Math.max(300, lr - idle), 0, 1.6);
+    const going = this.throttle > 0.25 || this.launchTimer > 0;
+    this.slipT = going ? (this.slipT || 0) + dt : Math.max(0, (this.slipT || 0) - dt * 3);
+    const stages = 0.3 + 0.7 * smoothstep(0, 2.4, this.slipT);
+    const boxRpm = Math.abs(this.wheelW * this.ratio()) * RAD2RPM;
+    if (this.slipT > 1.2 && boxRpm > this.rpm * 0.97) return 1;     // fully locked up
+    return clamp(cf * cf * stages, 0, 1);
+  }
+
   autoEngagement(dt) {
+    if (this.spec.slipper) return this.slipperEngagement(dt);
     if (this.shiftTimer > 0) { this.shiftTimer -= dt; return 0; }
     if (this.gear === 0) return 0;
     const boxRpm = Math.abs(this.wheelW * this.ratio()) * RAD2RPM;
@@ -235,10 +255,11 @@ export class Drivetrain {
    * @param dt     step length
    * @param v      forward speed of the rear axle (m/s)
    * @param N      total normal load on rear tyres (N)
-   * @param mu     surface friction multiplier
+   * @param mu     surface friction multiplier (driving)
+   * @param muBrake  friction while the tyre brakes (no drag-slick launch bonus)
    * @returns rear longitudinal tyre force (N, + = forward)
    */
-  step(dt, v, N, mu) {
+  step(dt, v, N, mu, muBrake = mu) {
     const s = this.spec;
     const r = s.wheelRadius;
     const Ie = s.engineInertia;
@@ -292,7 +313,7 @@ export class Drivetrain {
       const up = 2300 + (red - 150 - 2300) * Math.pow(thr, 1.4);
       const lowerRpm = this.gear > 1 ? roadRpm(this.gear - 1) : Infinity;
       const wantDown = rpm < 1150 + 1500 * thr || (thr > 0.85 && lowerRpm < red * 0.8);
-      if (this.gear < 5 && rpm > up) { this.requestGear(this.gear + 1, v); this.autoCool = 0.8; }
+      if (this.gear < s.gears.length && rpm > up) { this.requestGear(this.gear + 1, v); this.autoCool = 0.8; }
       else if (this.gear > 1 && wantDown && lowerRpm < up - 700) { this.requestGear(this.gear - 1, v); this.autoCool = 0.6; }
     }
 
@@ -342,7 +363,7 @@ export class Drivetrain {
       }
     }
     if (this.launchArmed) engage = 0;
-    else if (launching) engage = this.launchClutch;
+    else if (launching && !s.slipper) engage = this.launchClutch;
     // Hand brake: the clutch opens automatically so locking the rears never stalls the engine
     if (this.handbrake && this.gear !== 0) { engage = 0; this.antiStall = Math.max(this.antiStall, 1); }
     this.clutchEngage = engage;
@@ -358,6 +379,7 @@ export class Drivetrain {
     // The torque kick breaks the rears loose; once they're spinning, full grip returns so the
     // spinning tyres still drive the car forward through the slide
     const muDrive = mu * (1 - 0.3 * this.powerSlide * clamp(1 - Math.abs(this.slip) / 0.35, 0, 1));
+    const muB = Math.min(muBrake, muDrive);
     // Nitrous: a big wet shot, ~+55 % torque (≈ +380 hp at the peak), only with the engine lit
     this.nitrousAmt += ((this.running ? this.nitrous : 0) - this.nitrousAmt) * Math.min(1, dt / 0.08);
     const nosMul = 1 + 0.55 * this.nitrousAmt;
@@ -414,7 +436,7 @@ export class Drivetrain {
         if (this.starterTime > 0) Te += (rpm < 260 ? 150 : 40) * Math.max(1, (s.frictionScale || 1) * 1.3);
       }
 
-      const tyre = this.tyre(this.wheelW, v, N, muDrive);
+      const tyre = this.tyre(this.wheelW, v, N, muDrive, muB);
       let locked = false;
 
       if (G === 0 || Tcap < 1) {
@@ -479,7 +501,7 @@ export class Drivetrain {
         this.events.push('stall');
       }
 
-      const out = this.tyre(this.wheelW, v, N, muDrive);
+      const out = this.tyre(this.wheelW, v, N, muDrive, muB);
       Fsum += out.F;
       slipSum += out.s;
       loadSum += load;
@@ -504,7 +526,7 @@ export class Drivetrain {
       const rpmNow = this.rpm;
       // Heat builds only while bouncing off the rev limiter (or beyond it)
       // (not in top gear: running out of revs at top speed is the car's speed limit, not abuse)
-      if ((this.cutAmount > 0.2 || rpmNow > s.limiterRpm) && this.gear !== 5) this.heat += dt;
+      if ((this.cutAmount > 0.2 || rpmNow > s.limiterRpm) && this.gear !== s.gears.length) this.heat += dt;
       else this.heat = Math.max(0, this.heat - dt);
       if (this.engineDamage >= 1) this.blow('pressure');
       else if (s.limiterHeat && this.heat > s.limiterHeat) this.blow('heat');

@@ -180,7 +180,7 @@ export function buildTrees(track, group, rand, quality, keepClear = []) {
   let tries = 0;
   while (pines.length + broad.length < count && tries++ < 40000) {
     const x = B.minX - M + rand() * (B.maxX - B.minX + 2 * M), z = B.minZ - M + rand() * (B.maxZ - B.minZ + 2 * M);
-    if (!track.clearOfTrack(x, z, 26)) continue;
+    if (!track.clearOfTrack(x, z, track.wallOff + 6)) continue;
     if (track.inClearZone(x, z) || track.onPad(x, z)) continue;   // keep the grandstand/pit area (and the free-roam pad) open
     if (keepClear.some(b => b.clear.some(p => (p.x - x) ** 2 + (p.z - z) ** 2 < 28 * 28))) continue;   // don't hide the billboards
     const k = 0.75 + rand() * 0.7;
@@ -218,11 +218,11 @@ export function buildGrassTufts(track, group, rand, quality) {
   for (let i = 0; i < n; i++) {
     const k = (rand() * track.N) | 0;
     const side = rand() < 0.5 ? -1 : 1;
-    const lat = track.half + 3.8 + rand() * 4.6;
+    const lat = track.half + track.curbW + track.vergeW + 0.6 + rand() * 5;
     const p = track.points[k], r = track.rights[k], t = track.tangents[k];
     const along = (rand() - 0.5) * track.ds;
     const x = p.x + r.x * side * lat + t.x * along, z = p.z + r.z * side * lat + t.z * along;
-    if (!track.clearOfTrack(x, z, track.half + 3.6, k)) continue;
+    if (!track.clearOfTrack(x, z, track.half + track.curbW + track.vergeW + 0.4, k)) continue;
     const s = 0.5 + rand() * 0.6;
     items.push({ x, y: track.height(x, z) - 0.05, z, rot: rand() * 6.28, sx: s, sy: s * (0.7 + rand() * 0.6), color: tint.setHSL(0.22 + rand() * 0.06, 0.5, 0.72 + rand() * 0.26).clone() });
   }
@@ -253,6 +253,8 @@ export function buildMountains(group, rand, bounds = { cx: 0, cz: -280, R: 900 }
   // Sky horizon colour (display space) converted to linear so the ridges fade into it exactly
   const haze = new THREE.Color().setRGB(0.74, 0.83, 0.92, THREE.SRGBColorSpace);
   const layers = [
+    // far, pale range for horizon depth (drawn first, mostly lost in the haze)
+    { R: 3350 + grow, base: 220, amp: 760, freq: [3, 7, 17], rock: 0x7b8aa0, high: 0x9aa8ba, snow: 700, haze: 0.56 },
     { R: 2550 + grow, base: 120, amp: 520, freq: [2, 6, 13], rock: 0x56657a, high: 0x7a8798, snow: 440, haze: 0.3 },
     { R: 1900 + grow, base: 30, amp: 170, freq: [4, 9, 21], rock: 0x2f4630, high: 0x4f6450, snow: 1e9, haze: 0.12 },
   ];
@@ -331,7 +333,7 @@ export function buildBillboards(track, group, info) {
     const ax = nz, az = -nx;   // board's long axis
     if (track.inClearZone(x, z, 10)) return false;   // grandstands and pit building
     // Every part of the face and legs stays at least 19 m from the centreline (3 m behind the barriers)
-    if (![-1, -0.66, -0.33, 0, 0.33, 0.66, 1].every(f => track.clearOfTrack(x + ax * f * (W / 2 + 1), z + az * f * (W / 2 + 1), 19))) return false;
+    if (![-1, -0.66, -0.33, 0, 0.33, 0.66, 1].every(f => track.clearOfTrack(x + ax * f * (W / 2 + 1), z + az * f * (W / 2 + 1), track.wallOff + 3))) return false;
     // On hills: stand on the lowest ground under the face (legs reach down into the slope)
     const ys = [-1, 0, 1].map(f => track.height(x + ax * f * W / 2, z + az * f * W / 2));
     const y0 = Math.min(...ys), sink = Math.max(...ys) - y0;

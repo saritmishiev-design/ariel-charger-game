@@ -2,6 +2,22 @@
 // chassis frame (origin = CoM, forward = -Z), plus wheels, contact shadow and exhaust flames.
 import * as THREE from '../vendor/three.module.min.js';
 import { rng, flakeNormalMap, contactShadowTexture } from './textures.js';
+
+let _glowTex = null;
+function glowTexture() {
+  if (_glowTex) return _glowTex;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)');
+  gr.addColorStop(0.25, 'rgba(255,200,190,0.75)');
+  gr.addColorStop(0.6, 'rgba(255,80,60,0.18)');
+  gr.addColorStop(1, 'rgba(255,0,0,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+  _glowTex = new THREE.CanvasTexture(c);
+  return _glowTex;
+}
 import { mergeByMaterial } from './merge.js';
 import { extrudeProfile, buildGTR, buildSentra, buildAMG, grilleTexture } from './bodies.js';
 
@@ -251,7 +267,7 @@ export class CarModel {
     this.paint = new THREE.MeshPhysicalMaterial({
       color: PAINTS.red.color, metalness: 0.55, roughness: 0.34,
       normalMap: flakeNormalMap(rng(77)), normalScale: new THREE.Vector2(0.35, 0.35),
-      clearcoat: 1, clearcoatRoughness: 0.025, envMap, envMapIntensity: 0.8,
+      clearcoat: 1, clearcoatRoughness: 0.025, envMap, envMapIntensity: 1.0,
     });
     const chrome = new THREE.MeshPhysicalMaterial({ color: 0xf2f2f4, metalness: 1, roughness: 0.06, envMap, envMapIntensity: 1.2 });
     const black = new THREE.MeshStandardMaterial({ color: 0x0b0b0c, roughness: 0.6, metalness: 0.2, envMap });
@@ -310,6 +326,14 @@ export class CarModel {
     const capMat = new THREE.MeshPhysicalMaterial({ color: rim.cap, metalness: 0.6, roughness: 0.3, clearcoat: 1, envMap });
     const slickMat = new THREE.MeshStandardMaterial({ color: 0xffd400, roughness: 0.6, emissive: 0x332a00 });
     const caliperMat = rim.caliper ? new THREE.MeshPhysicalMaterial({ color: rim.caliper, roughness: 0.35, clearcoat: 1, envMap }) : null;
+    // Brake discs (behind the spokes, don't spin visibly): they glow dull red → orange → yellow as the
+    // brake temperature climbs past ~450 °C. Front and rear heat with the brake bias.
+    this.rotorMats = [0, 1].map(() => new THREE.MeshStandardMaterial({ color: 0x5a5d62, metalness: 0.85, roughness: 0.38, emissive: 0x000000, envMap }));
+    const rotorGeo = new THREE.CylinderGeometry(1, 1, 0.026, 26);
+    rotorGeo.rotateZ(Math.PI / 2);
+    const hatGeo = new THREE.CylinderGeometry(1, 1, 0.05, 18);
+    hatGeo.rotateZ(Math.PI / 2);
+    const hatMat = new THREE.MeshStandardMaterial({ color: 0x2b2c2f, metalness: 0.6, roughness: 0.5 });
     for (let i = 0; i < 4; i++) {
       const rear = i >= 2;
       const w = rear ? spec.tyreWidthRear : spec.tyreWidthFront;
@@ -362,6 +386,17 @@ export class CarModel {
         lip.rotation.y = Math.PI / 2; lip.position.x = face;
         spin.add(lip);
       }
+      {
+        const rd = rr * 0.8;
+        const disc = new THREE.Mesh(rotorGeo, this.rotorMats[rear ? 1 : 0]);
+        disc.scale.set(1, rd, rd);
+        disc.position.x = side * (w / 2 - 0.085);
+        outer.add(disc);
+        const hat = new THREE.Mesh(hatGeo, hatMat);
+        hat.scale.set(1, rd * 0.42, rd * 0.42);
+        hat.position.x = side * (w / 2 - 0.06);
+        outer.add(hat);
+      }
       if (caliperMat) {
         // Big brake caliper behind the spokes (doesn't spin)
         const cal = new THREE.Mesh(new THREE.BoxGeometry(0.07, rr * 0.5, rr * 0.32), caliperMat);
@@ -375,6 +410,29 @@ export class CarModel {
     }
     mergeByMaterial(this.body);
     mergeByMaterial(this.interior);
+
+    // Brake-light glow: soft additive halos at the outer ends of the tail lamps (found from the
+    // merged tail-lamp geometry, so it works for every body), bright when braking
+    this.brakeGlow = [];
+    let tail = null;
+    this.body.traverse(o => { if (o.isMesh && o.material === this.tailMat) tail = o; });
+    if (tail) {
+      this.root.updateMatrixWorld(true);   // (root/body still at the origin: world = body frame)
+      const bb = new THREE.Box3().setFromObject(tail);
+      const glowMat = new THREE.SpriteMaterial({ map: glowTexture(), color: 0xff2a1a, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, depthWrite: false });
+      const cy = (bb.min.y + bb.max.y) / 2, z = bb.max.z + 0.04;
+      const inset = Math.min(0.18, (bb.max.x - bb.min.x) * 0.12);
+      for (const x of [bb.min.x + inset, bb.max.x - inset]) {
+        const sp = new THREE.Sprite(glowMat);
+        sp.position.set(x, cy, z);
+        sp.scale.set(0.7, 0.45, 1);
+        sp.renderOrder = 5;
+        this.body.add(sp);
+        this.brakeGlow.push(sp);
+      }
+      this.glowMat = glowMat;
+    }
 
     // Soft contact shadow / ambient occlusion on the ground under the car (added to the scene by main)
     this.contact = new THREE.Mesh(
@@ -509,9 +567,22 @@ export class CarModel {
       }
     }
 
-    // Lights
+    // Lights: brake lamps brighten with the pedal, plus a glow halo
     const braking = v.brakeInput > 0.05;
-    this.tailMat.emissiveIntensity = braking ? 2.4 : 0.35;
+    const bl = braking ? 0.65 + 0.35 * Math.min(1, v.brakeInput * 1.5) : 0;
+    this.tailMat.emissiveIntensity = braking ? 1.6 + 2.0 * bl : 0.35;
+    if (this.glowMat) this.glowMat.opacity += ((braking ? 0.55 + 0.45 * bl : 0) - this.glowMat.opacity) * Math.min(1, dt * 25 || 1);
+    // Glowing discs: front/rear temperature from the single brake-temperature lump and the bias
+    const T = v.brakeTemp, bias = v.spec.brakeBiasFront;
+    for (let a = 0; a < 2; a++) {
+      const Ta = T * (a === 0 ? 1 : 0.55 + 0.9 * (1 - bias));
+      const g = Math.max(0, Math.min(1, (Ta - 430) / 420));
+      const m = this.rotorMats[a];
+      if (g <= 0) { if (m.emissiveIntensity) { m.emissiveIntensity = 0; m.emissive.setRGB(0, 0, 0); } continue; }
+      // dull cherry red at ~450 °C, orange by ~650 °C, yellow-orange near 850 °C
+      m.emissive.setRGB(1, 0.12 + 0.5 * g * g, 0.02 + 0.12 * g * g * g);
+      m.emissiveIntensity = 0.25 + 2.6 * g;
+    }
     this.reverseMat.emissiveIntensity = v.drivetrain.gear === -1 ? 2 : 0;
   }
 }

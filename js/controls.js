@@ -1,12 +1,99 @@
 // Touch pedals, H-pattern shifter, tilt steering (DeviceOrientation), touch wheel & keyboard.
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 
-// Shifter slots: [column, row(-1 top / +1 bottom)] → gear
-const SLOTS = [
-  { gear: 1, col: 0, row: -1 }, { gear: 2, col: 0, row: 1 },
-  { gear: 3, col: 1, row: -1 }, { gear: 4, col: 1, row: 1 },
-  { gear: 5, col: 2, row: -1 }, { gear: -1, col: 2, row: 1 },
-];
+/**
+ * Multi-touch-safe "hold" control (pedal, slider, button). Each finger is tracked by its own
+ * Touch.identifier (touch events) or pointerId (mouse / pen), so steering with one finger while
+ * holding GAS with another can never leave a pedal stuck on:
+ *  • touchend / touchcancel remove exactly the fingers that lifted (changedTouches);
+ *  • every touch event anywhere on the page re-checks the fingers still on the glass (e.touches)
+ *    and drops any this control still thinks is down — so a lost touchend (iOS does lose them when
+ *    a finger slides off the button, during a system gesture or a multi-finger swipe) is healed
+ *    by the very next touch;
+ *  • pointerup / pointercancel / lostpointercapture are listened for on the window, so a mouse
+ *    released outside the control still lets go;
+ *  • release() (window blur, page hidden, menu) clears everything.
+ * Touch events take priority where they exist; pointer events then only drive mouse and pen.
+ */
+const HAS_TOUCH = typeof window !== 'undefined' && 'ontouchstart' in window;
+const allTrackers = new Set();
+if (HAS_TOUCH) {
+  const heal = (e) => { for (const t of allTrackers) t.reconcile(e.touches); };
+  // Capture phase on the document: runs even if a control stops propagation or the finger is elsewhere
+  for (const ev of ['touchstart', 'touchend', 'touchcancel']) document.addEventListener(ev, heal, { capture: true, passive: true });
+}
+
+export function holdTracker(el, { value = () => 1, onChange, onPress, register } = {}) {
+  const held = new Map();   // key ('t<id>' touch, 'p<id>' pointer) → value
+  const emit = () => onChange && onChange([...held.values()], held.size);
+  const t = {
+    get size() { return held.size; },
+    release() { if (held.size) { held.clear(); emit(); } },
+    reconcile(touches) {
+      if (!held.size) return;
+      const live = new Set();
+      for (let i = 0; i < touches.length; i++) live.add(`t${touches[i].identifier}`);
+      let changed = false;
+      for (const k of [...held.keys()]) if (k[0] === 't' && !live.has(k)) { held.delete(k); changed = true; }
+      if (changed) emit();
+    },
+  };
+  if (HAS_TOUCH) {
+    el.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      for (const tc of e.changedTouches) held.set(`t${tc.identifier}`, value(tc.clientY, tc.clientX));
+      onPress && onPress();
+      emit();
+    }, { passive: false });
+    // A touch keeps reporting to the element it started on, even after sliding outside it
+    el.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      let changed = false;
+      for (const tc of e.changedTouches) {
+        const k = `t${tc.identifier}`;
+        if (held.has(k)) { held.set(k, value(tc.clientY, tc.clientX)); changed = true; }
+      }
+      if (changed) emit();
+    }, { passive: false });
+    const end = (e) => {
+      let changed = false;
+      for (const tc of e.changedTouches) changed = held.delete(`t${tc.identifier}`) || changed;
+      t.reconcile(e.touches);
+      if (changed) emit();
+    };
+    el.addEventListener('touchend', end);
+    el.addEventListener('touchcancel', end);
+  }
+  const isTouchPtr = (e) => HAS_TOUCH && e.pointerType === 'touch';
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (isTouchPtr(e)) return;
+    try { el.setPointerCapture(e.pointerId); } catch (err) { /* not capturable */ }
+    held.set(`p${e.pointerId}`, value(e.clientY, e.clientX));
+    onPress && onPress();
+    emit();
+  });
+  window.addEventListener('pointermove', (e) => {
+    const k = `p${e.pointerId}`;
+    if (!held.has(k)) return;
+    held.set(k, value(e.clientY, e.clientX));
+    emit();
+  });
+  const pend = (e) => { if (held.delete(`p${e.pointerId}`)) emit(); };
+  for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, pend);
+  el.addEventListener('lostpointercapture', pend);
+  allTrackers.add(t);
+  register && register(t);
+  return t;
+}
+
+// Shifter slots: [column, row(-1 top / +1 bottom)] → gear. An n-speed H-pattern: 1/2 in the
+// first plane, 3/4 in the next … and reverse in the slot after the top gear.
+function makeSlots(n) {
+  const slots = [];
+  for (let g = 1; g <= n + 1; g++) slots.push({ gear: g > n ? -1 : g, col: Math.floor((g - 1) / 2), row: g % 2 ? -1 : 1 });
+  return slots;
+}
 
 export class Controls {
   constructor({ onGear, onIgnition, haptic }) {
@@ -26,6 +113,7 @@ export class Controls {
     this.touchSteer = 0;
     this.keySteer = 0;
     this.enabled = true;
+    this.trackers = [];
 
     this.bindPedal('gas');
     this.bindPedal('brake');
@@ -34,6 +122,11 @@ export class Controls {
     this.bindWheel();
     this.bindKeyboard();
     window.addEventListener('deviceorientation', (e) => this.onOrientation(e));
+    // Anything that can swallow a finger's touchend resets every pedal to 0 %
+    const lost = () => this.releaseAll();
+    window.addEventListener('blur', lost);
+    window.addEventListener('pagehide', lost);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) lost(); });
   }
 
   // ---------------- Tilt ----------------
@@ -70,43 +163,65 @@ export class Controls {
   bindPedal(name) {
     const el = document.getElementById(`pedal-${name}`);
     const fill = el.querySelector('.fill');
-    const ptrs = new Map();
     const pct = name === 'gas' ? el.querySelector('.pct') : null;
-    const valueFor = (ev) => {
+    const valueFor = (y) => {
       const r = el.getBoundingClientRect();
-      const rel = clamp((ev.clientY - r.top) / r.height, 0, 1);
+      const rel = clamp((y - r.top) / r.height, 0, 1);
       // Throttle slider: the finger's height is the throttle, 0 % at the bottom to 100 % at the top
       if (name === 'gas' && this.gasMode === 'slider') return clamp((1 - rel - 0.05) / 0.88, 0, 1);
       // Pedal: upper part feathers it, the lower 35 % is flat-out
       return clamp(0.3 + 0.7 * rel / 0.65, 0.3, 1);
     };
-    const update = () => {
-      let v = 0, any = false;
-      for (const x of ptrs.values()) { v = Math.max(v, x); any = true; }
+    const render = (v, any) => {
       this.pedals[name] = v;
       fill.style.transform = `scaleY(${v})`;
       el.classList.toggle('down', any);
       if (pct) { pct.textContent = any ? `${Math.round(v * 100)}%` : ''; el.style.setProperty('--v', v.toFixed(3)); }
     };
-    el.addEventListener('pointerdown', (ev) => {
-      ev.preventDefault();
-      el.setPointerCapture(ev.pointerId);
-      ptrs.set(ev.pointerId, valueFor(ev));
-      if (name === 'clutch') this.haptic(8);
-      update();
+    holdTracker(el, {
+      value: (y) => valueFor(y),
+      onChange: (vals) => {
+        let v = 0;
+        for (const x of vals) v = Math.max(v, x);
+        render(v, vals.length > 0);
+      },
+      onPress: () => { if (name === 'clutch') this.haptic(8); },
+      register: (t) => this.trackers.push(t),
     });
-    el.addEventListener('pointermove', (ev) => {
-      if (!ptrs.has(ev.pointerId)) return;
-      ptrs.set(ev.pointerId, valueFor(ev));
-      update();
-    });
-    const end = (ev) => { ptrs.delete(ev.pointerId); update(); };
-    el.addEventListener('pointerup', end);
-    el.addEventListener('pointercancel', end);
-    el.addEventListener('lostpointercapture', end);
+  }
+
+  /** Drop every held pedal / button (focus lost, app hidden, menu opened). */
+  releaseAll() {
+    for (const t of this.trackers) t.release();
+    this.touchSteer = 0;
   }
 
   // ---------------- Shifter ----------------
+  /** Lay the H-pattern out for an n-speed box (1–8 forward gears + R). */
+  setGearCount(n) {
+    n = Math.max(1, Math.min(8, n | 0));
+    this.gearCount = n;
+    this.slots = makeSlots(n);
+    this.cols = Math.floor(n / 2) + 1;
+    const el = this.shifterEl;
+    if (!el) return;
+    const cx = (c) => (c * 2 + 1) / (2 * this.cols);
+    const xs = Array.from({ length: this.cols }, (_, c) => 120 * cx(c));
+    const svg = el.querySelector('svg');
+    svg.innerHTML = `<path d="${xs.map(x => `M${x.toFixed(1)} 19 V101`).join(' ')} M${xs[0].toFixed(1)} 60 H${xs[xs.length - 1].toFixed(1)}" />`;
+    el.querySelectorAll('b').forEach(b => b.remove());
+    for (const sl of this.slots) {
+      const b = document.createElement('b');
+      b.style.left = `${(cx(sl.col) * 100).toFixed(2)}%`;
+      b.style.top = sl.row < 0 ? '6%' : '94%';
+      b.textContent = sl.gear === -1 ? 'R' : String(sl.gear);
+      if (sl.gear === -1) b.className = 'rev';
+      el.insertBefore(b, this.knobEl);
+    }
+    el.style.setProperty('--cols', this.cols);
+    if (this.renderKnob && this.shift) this.forceNeutral();
+  }
+
   bindShifter() {
     const el = document.getElementById('shifter');
     const knob = document.getElementById('knob');
@@ -114,7 +229,9 @@ export class Controls {
     this.knobEl = knob;
     const st = { mode: 'neutral', col: 1, x: 0.5, y: 0.5, ptr: null, dragOff: [0, 0] };
     this.shift = st;
-    const colX = (c) => (c * 2 + 1) / 6;
+    if (!this.slots) this.setGearCount(5);
+    const colX = (c) => (c * 2 + 1) / (2 * this.cols);
+    this.colX = colX;
     const TOP = 0.16, BOT = 0.84, MID = 0.5;
 
     const render = () => {
@@ -125,8 +242,9 @@ export class Controls {
 
     const slotAt = () => {
       if (st.mode !== 'column') return 0;
-      if (st.y <= TOP + 0.1) return SLOTS.find(s => s.col === st.col && s.row === -1).gear;
-      if (st.y >= BOT - 0.1) return SLOTS.find(s => s.col === st.col && s.row === 1).gear;
+      const pick = (row) => { const s = this.slots.find(x => x.col === st.col && x.row === row); return s ? s.gear : 0; };
+      if (st.y <= TOP + 0.1) return pick(-1);
+      if (st.y >= BOT - 0.1) return pick(1);
       return 0;
     };
 
@@ -139,7 +257,7 @@ export class Controls {
         if (g !== 0) this.haptic(18);
       } else {
         // Grind: knob kicked back out of the gate
-        st.y = g === -1 || SLOTS.find(s => s.gear === g).row === 1 ? MID + 0.12 : MID - 0.12;
+        st.y = this.slots.find(s => s.gear === g).row === 1 ? MID + 0.12 : MID - 0.12;
         el.classList.remove('grind'); void el.offsetWidth; el.classList.add('grind');
         this.haptic([30, 20, 30, 20, 30]);
         if (this.currentGear !== 0) { this.onGear(0); this.currentGear = 0; }
@@ -150,19 +268,20 @@ export class Controls {
 
     const move = (nx, ny) => {
       if (st.mode === 'neutral') {
-        st.x = clamp(nx, colX(0), colX(2));
+        const last = this.cols - 1;
+        st.x = clamp(nx, colX(0), colX(last));
         st.y = MID;
         let best = 0, bd = 9;
-        for (let c = 0; c < 3; c++) { const d = Math.abs(st.x - colX(c)); if (d < bd) { bd = d; best = c; } }
-        if (Math.abs(ny - MID) > 0.1 && bd < 0.14) {
+        for (let c = 0; c <= last; c++) { const d = Math.abs(st.x - colX(c)); if (d < bd) { bd = d; best = c; } }
+        if (Math.abs(ny - MID) > 0.1 && bd < 0.42 / this.cols) {
           st.mode = 'column'; st.col = best; st.x = colX(best);
         }
       }
       if (st.mode === 'column') {
         st.x = colX(st.col);
         st.y = clamp(ny, TOP, BOT);
-        if (Math.abs(st.y - MID) < 0.06 && Math.abs(nx - colX(st.col)) > 0.09) {
-          st.mode = 'neutral'; st.y = MID; st.x = clamp(nx, colX(0), colX(2));
+        if (Math.abs(st.y - MID) < 0.06 && Math.abs(nx - colX(st.col)) > 0.27 / this.cols) {
+          st.mode = 'neutral'; st.y = MID; st.x = clamp(nx, colX(0), colX(this.cols - 1));
         }
       }
       render();
@@ -179,7 +298,7 @@ export class Controls {
       st.ptr = ev.pointerId;
       if (kd > 42) {
         // Tap-to-shift: jump through neutral straight into the touched slot
-        const slot = SLOTS.reduce((a, s) => {
+        const slot = this.slots.reduce((a, s) => {
           const d = Math.hypot(nx - colX(s.col), ny - (s.row < 0 ? TOP : BOT));
           return d < a.d ? { s, d } : a;
         }, { s: null, d: 9 });
@@ -214,11 +333,12 @@ export class Controls {
   /** Programmatic shift (keyboard): positions the knob too. */
   selectGear(g) {
     const st = this.shift;
-    const colX = (c) => (c * 2 + 1) / 6;
+    const colX = this.colX;
     if (this.currentGear !== 0) { this.onGear(0); this.currentGear = 0; }
     st.mode = 'neutral'; st.y = 0.5;
     if (g === 0) { this.renderKnob(); return; }
-    const s = SLOTS.find(x => x.gear === g);
+    const s = this.slots.find(x => x.gear === g);
+    if (!s) { this.renderKnob(); return; }
     this.moveKnob(colX(s.col), 0.5);
     this.moveKnob(colX(s.col), s.row < 0 ? 0.16 : 0.84);
   }
@@ -234,21 +354,15 @@ export class Controls {
   bindWheel() {
     const el = document.getElementById('touchwheel');
     const thumb = el.querySelector('.thumb');
-    let ptr = null, x0 = 0;
-    el.addEventListener('pointerdown', (ev) => {
-      ev.preventDefault(); el.setPointerCapture(ev.pointerId); ptr = ev.pointerId;
-      const r = el.getBoundingClientRect();
-      x0 = r.left + r.width / 2;
-      this.touchSteer = -clamp((ev.clientX - x0) / (r.width / 2), -1, 1);
+    // The first finger down owns the wheel; its horizontal offset from the centre is the lock
+    holdTracker(el, {
+      value: (y, x) => {
+        const r = el.getBoundingClientRect();
+        return -clamp((x - (r.left + r.width / 2)) / (r.width / 2), -1, 1);
+      },
+      onChange: (vals) => { this.touchSteer = vals.length ? vals[0] : 0; },
+      register: (t) => this.trackers.push(t),
     });
-    el.addEventListener('pointermove', (ev) => {
-      if (ev.pointerId !== ptr) return;
-      const r = el.getBoundingClientRect();
-      this.touchSteer = -clamp((ev.clientX - x0) / (r.width / 2), -1, 1);
-    });
-    const end = (ev) => { if (ev.pointerId === ptr) { ptr = null; this.touchSteer = 0; } };
-    el.addEventListener('pointerup', end);
-    el.addEventListener('pointercancel', end);
     this.wheelThumb = thumb;
   }
 
@@ -258,7 +372,7 @@ export class Controls {
       if (e.repeat) return;
       const k = e.key.toLowerCase();
       this.keys.add(k);
-      if ('12345'.includes(k) && k.length === 1) this.selectGear(+k);
+      if ('12345678'.includes(k) && k.length === 1 && +k <= this.gearCount) this.selectGear(+k);
       else if (k === 'r') this.selectGear(-1);
       else if (k === 'n' || k === '0') this.selectGear(0);
       else if (k === 'i' || k === 'enter') this.onIgnition();
